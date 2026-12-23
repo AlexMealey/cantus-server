@@ -25,12 +25,23 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_LISTEN` | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | IP address and port |
 | `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, and later the music |
 | `CANTUS_CORS_ORIGINS` | none | Comma-separated origins of the web app |
+| `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
 Errors have one shape: `{"error": {"code": "not_found", "message": "..."}}`.
 Programs should rely on `code`; `message` may change.
+
+## Accounts
+
+While a server has no accounts, it prints a one-time setup token in its log at
+each start. Enter it in the web app to create the administrator. Everyone else
+joins through invite links made in the web app under People.
+
+People have a role (administrator, contributor or listener) plus individual
+exceptions. Nobody can grant permissions they do not have. If someone forgets
+their password, create a reset link for them; the server sends no email.
 
 ## Deployment
 
@@ -41,6 +52,7 @@ and 443 open. Caddy obtains the TLS certificate.
 cd deploy
 cp .env.example .env         # then edit it
 docker compose up -d --build
+docker compose logs server   # shows the setup token
 ```
 
 If the VPS has too little memory to compile, build the image elsewhere and

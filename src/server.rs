@@ -1,4 +1,4 @@
-use std::{any::Any, future::Future};
+use std::{any::Any, future::Future, net::SocketAddr};
 
 use anyhow::Context;
 use axum::{
@@ -12,11 +12,13 @@ use tokio::{net::TcpListener, sync::oneshot};
 use tower_http::{
     catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, CorsLayer},
+    set_header::SetResponseHeaderLayer,
     trace::TraceLayer,
 };
 
 use crate::{
     api::{self, AppState, ServerInfo},
+    auth::token,
     config::Config,
     db,
     error::ApiError,
@@ -26,6 +28,8 @@ use crate::{
 pub struct App {
     pub router: Router,
     pub db: SqlitePool,
+    /// Present while the server has no accounts.
+    pub setup_token: Option<String>,
 }
 
 /// Opens the database and assembles the router.
@@ -33,12 +37,21 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
     // Checked first so that a bad path does not leave a new database behind.
     let web = config.web_dir.clone().map(WebApp::new).transpose()?;
     let db = db::open(&config.data_dir).await?;
+    let setup_required = !api::has_users(&mut *db.acquire().await?).await?;
+    let setup_token = setup_required.then(token::generate);
+    if let Some(token) = &setup_token {
+        tracing::warn!("no accounts yet; create the administrator with setup token {token}");
+    }
     let state = AppState {
         server: ServerInfo {
             id: db::server_id(&db).await?,
             name: config.server_name.clone(),
             version: env!("CARGO_PKG_VERSION").into(),
+            setup_required,
         },
+        limiter: Default::default(),
+        setup_token: setup_token.as_deref().map(Into::into),
+        behind_proxy: config.behind_proxy,
         db: db.clone(),
     };
 
@@ -50,6 +63,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
     Ok(App {
         router: with_middleware(router, config.cors_origins.clone()),
         db,
+        setup_token,
     })
 }
 
@@ -72,6 +86,11 @@ fn with_middleware(router: Router, origins: Vec<HeaderValue>) -> Router {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE]);
     router
         .layer(CatchPanicLayer::custom(panic_response))
+        // API replies are private, and some contain tokens.
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .layer(trace)
         .layer(cors)
 }
@@ -111,7 +130,12 @@ pub async fn run(
     );
 
     let (draining_tx, draining) = oneshot::channel();
-    let server = axum::serve(listener, app.router).with_graceful_shutdown(async move {
+    let server = axum::serve(
+        listener,
+        app.router
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
         shutdown.await;
         tracing::info!("shutting down");
         let _ = draining_tx.send(());

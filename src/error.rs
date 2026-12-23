@@ -1,5 +1,8 @@
+use std::fmt::Display;
+
 use axum::{
     Json,
+    extract::rejection::JsonRejection,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -23,10 +26,26 @@ pub struct ErrorDetail {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("Sign in to continue.")]
+    Unauthorized,
+    #[error("The username or password is wrong.")]
+    InvalidCredentials,
+    #[error("You do not have permission to do this.")]
+    Forbidden,
     #[error("The requested resource does not exist.")]
     NotFound,
+    #[error("This link has expired or was already used.")]
+    LinkInvalid,
     #[error("This method is not supported here.")]
     MethodNotAllowed,
+    #[error("That username is taken.")]
+    UsernameTaken,
+    #[error("This server is already set up.")]
+    AlreadySetUp,
+    #[error("Too many attempts. Try again in 15 minutes.")]
+    RateLimited,
     #[error("The database is unavailable.")]
     DatabaseUnavailable,
     #[error("An internal error occurred.")]
@@ -34,13 +53,43 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+
+    /// Logs the cause, which clients must not see.
+    pub fn internal(context: &str, error: impl Display) -> Self {
+        tracing::error!(%error, "{context}");
+        Self::Internal
+    }
+
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
+            Self::Invalid(_) => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::InvalidCredentials => (StatusCode::FORBIDDEN, "invalid_credentials"),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::LinkInvalid => (StatusCode::NOT_FOUND, "link_invalid"),
             Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            Self::UsernameTaken => (StatusCode::CONFLICT, "username_taken"),
+            Self::AlreadySetUp => (StatusCode::CONFLICT, "already_set_up"),
+            Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Self::DatabaseUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::internal("database query failed", error)
+    }
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::invalid(rejection.body_text())
     }
 }
 

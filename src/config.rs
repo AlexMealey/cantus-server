@@ -13,6 +13,9 @@ pub struct Config {
     pub cors_origins: Vec<HeaderValue>,
     /// Built web app to serve next to the API.
     pub web_dir: Option<PathBuf>,
+    /// Set when a reverse proxy is the only way to reach the server. Clients
+    /// could otherwise forge their address.
+    pub behind_proxy: bool,
     /// How long open requests may continue after a shutdown signal. Kept below
     /// Docker's default 10 second kill timeout.
     pub shutdown_grace: Duration,
@@ -58,6 +61,11 @@ impl Config {
                 .collect::<Result<_, _>>()
                 .context("CANTUS_CORS_ORIGINS is invalid")?,
             web_dir: get("CANTUS_WEB_DIR").map(PathBuf::from),
+            behind_proxy: match get("CANTUS_BEHIND_PROXY").as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                Some(_) => bail!("CANTUS_BEHIND_PROXY must be true or false"),
+            },
             shutdown_grace: Duration::from_secs(8),
         })
     }
@@ -147,5 +155,6 @@ mod tests {
             );
         }
         assert!(config(&[("CANTUS_LISTEN", "8080")]).is_err());
+        assert!(config(&[("CANTUS_BEHIND_PROXY", "yes")]).is_err());
     }
 }

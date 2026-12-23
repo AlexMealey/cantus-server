@@ -8,6 +8,8 @@ services:
     environment:
       CANTUS_SERVER_NAME: ${CANTUS_SERVER_NAME:-}
       CANTUS_CORS_ORIGINS: ${CANTUS_CORS_ORIGINS:-}
+      # Caddy is the only way in: the server publishes no port of its own.
+      CANTUS_BEHIND_PROXY: "true"
       CANTUS_LOG: ${CANTUS_LOG:-}
     volumes:
       - ${CANTUS_DATA_PATH:-data}:/data

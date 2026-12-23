@@ -7,14 +7,17 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
-axum = "0.8.9"
+argon2 = "0.6.0"
+axum = { version = "0.8.9", features = ["macros"] }
 clap = { version = "4.6.10", features = ["derive"] }
+getrandom = "0.4.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "json"] }
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
-tower-http = { version = "0.7.1", features = ["cors", "fs", "trace", "catch-panic"] }
+tower-http = { version = "0.7.1", features = ["cors", "fs", "trace", "catch-panic", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 utoipa = { version = "6.0.0", features = ["uuid"] }
@@ -30,3 +33,9 @@ tower = { version = "0.5.3", features = ["util"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Unoptimised password hashing takes seconds and makes tests crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

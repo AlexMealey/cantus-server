@@ -25,6 +25,8 @@ pub struct ServerInfo {
     pub id: Uuid,
     pub name: String,
     pub version: String,
+    /// Whether the first administrator still has to be created.
+    pub setup_required: bool,
 }
 
 /// Check that the server can read its database
@@ -64,6 +66,11 @@ pub async fn get_health(State(state): State<AppState>) -> Result<Json<Health>, A
     tag = "system",
     responses((status = 200, body = ServerInfo, description = "Server identity"))
 )]
-pub async fn get_server(State(state): State<AppState>) -> Json<ServerInfo> {
-    Json(state.server)
+pub async fn get_server(State(state): State<AppState>) -> Result<Json<ServerInfo>, ApiError> {
+    let mut server = state.server;
+    if server.setup_required {
+        let mut db = state.db.acquire().await?;
+        server.setup_required = !super::has_users(&mut db).await?;
+    }
+    Ok(Json(server))
 }
