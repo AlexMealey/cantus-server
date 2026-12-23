@@ -1,0 +1,151 @@
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use anyhow::{Context, bail, ensure};
+use axum::http::{HeaderValue, Uri};
+
+/// Runtime settings, read from `CANTUS_*` environment variables.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub data_dir: PathBuf,
+    pub server_name: String,
+    /// Exact origins allowed to call the API from a browser.
+    pub cors_origins: Vec<HeaderValue>,
+    /// Built web app to serve next to the API.
+    pub web_dir: Option<PathBuf>,
+    /// How long open requests may continue after a shutdown signal. Kept below
+    /// Docker's default 10 second kill timeout.
+    pub shutdown_grace: Duration,
+}
+
+impl Config {
+    pub fn from_env() -> anyhow::Result<Self> {
+        // An unreadable value must fail loudly, not fall back to a default.
+        for (key, value) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            ensure!(
+                !key.starts_with("CANTUS_") || value.to_str().is_some(),
+                "{key} is not valid UTF-8"
+            );
+        }
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Empty values count as unset, so compose files can pass variables through.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let get = |key: &str| {
+            lookup(key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+
+        Ok(Self {
+            listen: get("CANTUS_LISTEN")
+                .as_deref()
+                .unwrap_or("127.0.0.1:8080")
+                .parse()
+                .context("CANTUS_LISTEN must be an IP address and port, such as 0.0.0.0:8080")?,
+            data_dir: get("CANTUS_DATA_DIR")
+                .unwrap_or_else(|| "data".into())
+                .into(),
+            server_name: get("CANTUS_SERVER_NAME").unwrap_or_else(|| "Cantus".into()),
+            cors_origins: get("CANTUS_CORS_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(parse_origin)
+                .collect::<Result<_, _>>()
+                .context("CANTUS_CORS_ORIGINS is invalid")?,
+            web_dir: get("CANTUS_WEB_DIR").map(PathBuf::from),
+            shutdown_grace: Duration::from_secs(8),
+        })
+    }
+}
+
+/// Normalises to the form browsers send in `Origin`, so that a trailing slash
+/// or explicit default port does not silently block the web app.
+fn parse_origin(input: &str) -> anyhow::Result<HeaderValue> {
+    let uri: Uri = input
+        .parse()
+        .with_context(|| format!("{input:?} is not an origin"))?;
+    let scheme = uri.scheme_str().unwrap_or_default();
+    let default_port = match scheme {
+        "http" => ":80",
+        "https" => ":443",
+        _ => bail!("{input:?} must start with http:// or https://"),
+    };
+    let authority = uri.authority().map(|a| a.as_str()).unwrap_or_default();
+    ensure!(
+        !authority.is_empty() && !authority.contains(['@', '*']),
+        "{input:?} must name one exact host"
+    );
+    ensure!(
+        uri.path() == "/" && uri.query().is_none(),
+        "{input:?} must not contain a path"
+    );
+    let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+    Ok(format!("{scheme}://{authority}")
+        .to_ascii_lowercase()
+        .parse()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
+        Config::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn defaults_apply_to_missing_and_empty_values() {
+        for vars in [
+            &[][..],
+            &[("CANTUS_LISTEN", ""), ("CANTUS_WEB_DIR", " ")][..],
+        ] {
+            let config = config(vars).unwrap();
+            assert_eq!(config.listen, "127.0.0.1:8080".parse().unwrap());
+            assert_eq!(config.web_dir, None);
+            assert!(config.cors_origins.is_empty());
+        }
+    }
+
+    #[test]
+    fn origins_are_normalised() {
+        let config = config(&[(
+            "CANTUS_CORS_ORIGINS",
+            "https://Music.example/, https://a.example:443,http://localhost:5173",
+        )])
+        .unwrap();
+        assert_eq!(
+            config.cors_origins,
+            [
+                "https://music.example",
+                "https://a.example",
+                "http://localhost:5173"
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        for origin in [
+            "*",
+            "music.example",
+            "https://*.example",
+            "https://a.example/app",
+            "ftp://a.example",
+        ] {
+            assert!(
+                config(&[("CANTUS_CORS_ORIGINS", origin)]).is_err(),
+                "{origin}"
+            );
+        }
+        assert!(config(&[("CANTUS_LISTEN", "8080")]).is_err());
+    }
+}

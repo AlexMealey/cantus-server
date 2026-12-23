@@ -1,0 +1,3 @@
+{$CANTUS_DOMAIN} {
+	reverse_proxy server:8080
+}
