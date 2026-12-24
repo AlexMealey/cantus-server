@@ -23,7 +23,7 @@ use crate::{
     config::Config,
     db,
     error::ApiError,
-    library::Library,
+    library::{Library, small::Smaller},
     lookup::Lookup,
     web::WebApp,
 };
@@ -54,6 +54,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
             setup_required,
         },
         library: Arc::new(Library::open(&config.data_dir, config.min_free, &db).await?),
+        small: Arc::new(Smaller::new(&config.ffmpeg).await),
         lookup: Arc::new(Lookup::new(&config.services)?),
         backups: Arc::new(Backups::new(&config.data_dir)),
         limiter: Default::default(),
@@ -157,6 +158,12 @@ pub async fn run(
         "listening"
     );
 
+    let (small, library, db) = (
+        app.state.small.clone(),
+        app.state.library.clone(),
+        app.db.clone(),
+    );
+    let shrinking = tokio::spawn(async move { small.work(&library, &db).await });
     let state = app.state;
     let cleaning = tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -188,6 +195,9 @@ pub async fn run(
         () = deadline => tracing::warn!("closing connections that did not finish in time"),
     }
     cleaning.abort();
+    // Starts the current song again next time.
+    shrinking.abort();
+    let _ = shrinking.await;
     app.db.close().await;
     tracing::info!("stopped");
     Ok(())

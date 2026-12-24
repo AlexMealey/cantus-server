@@ -1,11 +1,14 @@
 # cantus-server
 
 Backend of Cantus, a private, self-hosted music service for a small group of
-invited people. It stores and serves music and never transcodes it.
+invited people. It stores and serves music, and can make smaller
+copies of large files in the background.
 
 ## Development
 
-Needs stable Rust and a C compiler (for the bundled SQLite).
+Needs stable Rust and a C compiler (for the bundled SQLite). Smaller files need
+ffmpeg with libopus, and `nice` and `ionice`; without them they are not offered.
+Their tests are skipped too, unless `CANTUS_TEST_FFMPEG` has the path of one.
 
 ```sh
 cargo run                    # http://127.0.0.1:8080/api/v1/health
@@ -28,6 +31,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
 | `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
+| `CANTUS_FFMPEG` | `ffmpeg` | The program that makes smaller files |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
 | `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL`, `CANTUS_LASTFM_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
@@ -54,6 +58,19 @@ even with different tags, is stored once and linked to both albums.
 Uploads use the [tus](https://tus.io) protocol, so they continue after an
 interruption. Unfinished ones are deleted after 7 days. Deleting an album also
 deletes its songs, unless another album uses them.
+
+Large files can get a smaller copy for streaming (Opus, 160 kbps) in `small/`:
+FLAC, anything above 256 kbps and anything from 15 MB, if it saves at least a
+fifth. Whoever uploads an album decides, and administrators can have copies made
+of the rest of the library. `src/library/small.rs` runs ffmpeg for one song at a
+time, on one thread, with the lowest priority and at most 8 times as fast as
+listening. The list survives restarts. Missing copies are made again at the next
+start, so backups can leave them out.
+
+The image builds a small ffmpeg from Debian's source, with only the parts this
+needs. After changing the ffmpeg command, test with that one too: copy
+`/usr/local/bin/ffmpeg` out of the image and set `CANTUS_FFMPEG` to its path for
+`cargo test`, next to `CANTUS_TEST_FFMPEG`.
 
 Every edit, merge and deletion can be undone for 30 days. The files it needs
 stay on disk until then, or until someone chooses "Free space" in the history.

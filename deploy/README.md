@@ -100,7 +100,8 @@ rsync -av --exclude '/cantus.*' --exclude /uploads root@VPS:/srv/cantus/ cantus-
 This copies the nightly databases first and then all covers and music, so every
 database finds its files. After the first time it only copies what is new. It
 never deletes anything on your PC. The backup contains password hashes and all
-of the music, so keep it private.
+of the music, so keep it private. To save space, add `--exclude /small`: the
+server makes missing smaller files again when it starts.
 
 To make a copy of the database at any time:
 
@@ -147,6 +148,10 @@ If an update changes the database, the server first saves it as
 `before-update-….db`. To return to the old version, restore that file as
 described above, but before starting again run
 `docker tag cantus-server:previous cantus-server`.
+
+Docker reuses earlier results, including Debian's packages and ffmpeg. Every
+month or so, build with `docker build --pull --no-cache -t cantus-server
+cantus-server` in step 3 to get their security updates.
 
 Caddy updates separately: `docker compose pull caddy`, then
 `docker compose up -d --no-build`.

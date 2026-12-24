@@ -5,6 +5,7 @@ pub mod fingerprint;
 pub mod history;
 pub mod related;
 pub mod search;
+pub mod small;
 pub mod tags;
 pub mod token;
 
@@ -53,7 +54,7 @@ pub struct Library {
 
 impl Library {
     pub async fn open(dir: &Path, min_free: u64, db: &SqlitePool) -> anyhow::Result<Self> {
-        for name in ["uploads", "music", "images"] {
+        for name in ["uploads", "music", "images", "small"] {
             let path = dir.join(name);
             std::fs::create_dir_all(&path)
                 .with_context(|| format!("cannot create {}", path.display()))?;
@@ -80,6 +81,11 @@ impl Library {
 
     pub fn audio_path(&self, sha256: &str, format: &str) -> PathBuf {
         self.stored("music", sha256, format)
+    }
+
+    /// The smaller copy of an audio file, named after the original.
+    pub fn small_path(&self, sha256: &str) -> PathBuf {
+        self.stored("small", sha256, "opus")
     }
 
     pub fn image_path(&self, id: &str, format: &str) -> PathBuf {
@@ -135,7 +141,7 @@ impl Library {
         stale.extend(
             audio
                 .iter()
-                .map(|(hash, format)| self.audio_path(hash, format)),
+                .flat_map(|(hash, format)| [self.audio_path(hash, format), self.small_path(hash)]),
         );
 
         // New covers get a day to be attached to an album.

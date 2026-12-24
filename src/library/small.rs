@@ -1,0 +1,352 @@
+//! Makes smaller copies of large files, one at a time and without hurry.
+
+use std::{
+    io,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use lofty::{config::ParseOptions, file::AudioFile, ogg::OpusFile};
+use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
+use tokio::{fs, process::Command, sync::Notify};
+
+use super::Library;
+
+/// Bytes in a millisecond of a copy, at 160 kbps
+pub const BYTES_PER_MS: i64 = 20;
+const BITRATE: &str = "160k";
+/// Times faster than listening. Keeps the disk free for people.
+const SPEED: &str = "8";
+/// Looks again after this long, for example because there was no space.
+const PAUSE: Duration = Duration::from_secs(60 * 60);
+
+/// Whether a copy of an audio file would be useful: the file is large, and at
+/// least a fifth of it can be saved.
+pub const WORTHWHILE: &str = "(audio_files.format = 'flac' OR audio_files.bitrate > 256
+    OR audio_files.size >= 15000000) AND audio_files.size >= audio_files.duration_ms * 25";
+
+/// Selects the size of the finished copy of an audio file.
+pub const SIZE: &str =
+    "(SELECT small_files.size FROM small_files WHERE small_files.audio_file_id = audio_files.id)";
+
+pub struct Smaller {
+    ffmpeg: String,
+    pub available: bool,
+    wake: Notify,
+}
+
+struct Job {
+    id: String,
+    sha256: String,
+    format: String,
+    size: i64,
+    duration_ms: i64,
+    channels: i64,
+}
+
+enum Outcome {
+    Ready(i64),
+    /// Trying again would not help.
+    Failed(String),
+}
+
+impl Smaller {
+    pub async fn new(ffmpeg: &str) -> Self {
+        let mut this = Self {
+            ffmpeg: ffmpeg.to_owned(),
+            available: false,
+            wake: Notify::new(),
+        };
+        let encoders = this.command().args(["-v", "error", "-encoders"]).output();
+        this.available = match encoders.await {
+            Ok(Output { status, stdout, .. }) => {
+                status.success() && String::from_utf8_lossy(&stdout).contains("libopus")
+            }
+            Err(_) => false,
+        };
+        if !this.available {
+            tracing::warn!("no ffmpeg with libopus; smaller files are not available");
+        }
+        this
+    }
+
+    /// Everything else on the machine goes first.
+    fn command(&self) -> Command {
+        let mut command = Command::new("nice");
+        command
+            .args(["-n", "19", "ionice", "-c", "3", &self.ffmpeg])
+            .args(["-nostdin", "-hide_banner"])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// Call after songs were added to the list.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Never returns, unless copies cannot be made.
+    pub async fn work(&self, library: &Library, db: &SqlitePool) {
+        if let Err(error) = tidy(library, db).await {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "cannot check the smaller files"
+            );
+        }
+        if !self.available {
+            return;
+        }
+        loop {
+            match self.next(library, db).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "smaller files have to wait")
+                }
+            }
+            tokio::select! {
+                () = self.wake.notified() => {}
+                () = tokio::time::sleep(PAUSE) => {}
+            }
+        }
+    }
+
+    /// Handles the next song. Returns whether there was one. An error means
+    /// that it can be tried again later.
+    async fn next(&self, library: &Library, db: &SqlitePool) -> anyhow::Result<bool> {
+        // Songs in the trash wait until someone brings them back.
+        let job: Option<(String, String, String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT audio_files.id, sha256, format, audio_files.size, duration_ms, channels
+             FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
+             WHERE state = 'waiting' AND audio_file_id IN (SELECT audio_file_id FROM recordings)
+             ORDER BY requested_at, small_files.rowid LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await?;
+        let Some((id, sha256, format, size, duration_ms, channels)) = job else {
+            return Ok(false);
+        };
+        let job = Job {
+            id,
+            sha256,
+            format,
+            size,
+            duration_ms,
+            channels,
+        };
+        check_space(library, db, &job).await?;
+        let partial = library
+            .dir
+            .join("small")
+            .join(format!("{}.partial", job.id));
+        let outcome = match self.convert(library, &job, &partial).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = fs::remove_file(&partial).await;
+                return Err(error);
+            }
+        };
+        if let Outcome::Failed(reason) = &outcome {
+            // A full disk is not the song's fault.
+            let space = check_space(library, db, &job).await;
+            let _ = fs::remove_file(&partial).await;
+            space?;
+            tracing::warn!(audio = job.id, reason, "cannot make a smaller file");
+        }
+        finish(library, db, &job, &partial, outcome).await?;
+        Ok(true)
+    }
+
+    async fn convert(
+        &self,
+        library: &Library,
+        job: &Job,
+        partial: &Path,
+    ) -> anyhow::Result<Outcome> {
+        let original = library.audio_path(&job.sha256, &job.format);
+        if !fs::try_exists(&original).await? {
+            return Ok(Outcome::Failed("The original is missing.".into()));
+        }
+        let mut command = self.command();
+        // The format is known, so ffmpeg must not guess: some formats refer to other files.
+        let format = if job.format == "m4a" {
+            "mov"
+        } else {
+            &job.format
+        };
+        command
+            .args(["-v", "error", "-protocol_whitelist", "file"])
+            .args(["-readrate", SPEED, "-threads", "1", "-f", format, "-i"])
+            .arg(address(&original))
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+            ])
+            .args(["-c:a", "libopus", "-b:a", BITRATE, "-threads", "1"]);
+        if job.channels > 2 {
+            command.args(["-ac", "2"]);
+        }
+        command.args(["-f", "ogg", "-y"]).arg(address(partial));
+        let limit = Duration::from_secs(600) + Duration::from_millis(job.duration_ms as u64 * 2);
+        let Ok(output) = tokio::time::timeout(limit, command.output()).await else {
+            return Ok(Outcome::Failed("It took too long.".into()));
+        };
+        let output = output.context("cannot start ffmpeg")?;
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let last = message.lines().last().unwrap_or_default();
+            let last: String = last.chars().take(300).collect();
+            return Ok(Outcome::Failed(format!("{}: {last}", output.status)));
+        }
+        let path = partial.to_owned();
+        let checked = tokio::task::spawn_blocking(move || check(&path)).await?;
+        let Ok((size, duration_ms)) = checked else {
+            return Ok(Outcome::Failed("The copy is damaged.".into()));
+        };
+        // A damaged original can end early without an error.
+        if (duration_ms - job.duration_ms).abs() > 1000 + job.duration_ms / 100 {
+            return Ok(Outcome::Failed(
+                "The copy is not as long as the original.".into(),
+            ));
+        }
+        if size >= job.size {
+            return Ok(Outcome::Failed("The copy is not smaller.".into()));
+        }
+        Ok(Outcome::Ready(size))
+    }
+}
+
+fn address(path: &Path) -> std::ffi::OsString {
+    let mut address = std::ffi::OsString::from("file:");
+    address.push(path);
+    address
+}
+
+/// Returns the size and duration, once the file would survive a power cut.
+fn check(path: &Path) -> anyhow::Result<(i64, i64)> {
+    let mut file = std::fs::File::open(path)?;
+    file.sync_all()?;
+    let opus = OpusFile::read_from(&mut file, ParseOptions::new().read_tags(false))?;
+    let duration = opus.properties().duration().as_millis() as i64;
+    Ok((file.metadata()?.len() as i64, duration))
+}
+
+async fn check_space(library: &Library, db: &SqlitePool, job: &Job) -> anyhow::Result<()> {
+    let promised: i64 =
+        sqlx::query_scalar("SELECT coalesce(sum(size), 0) FROM uploads WHERE state = 'receiving'")
+            .fetch_one(db)
+            .await?;
+    let needed = job.duration_ms * BYTES_PER_MS;
+    if !library.has_space(needed as u64, promised as u64)? {
+        bail!("the disk is almost full");
+    }
+    Ok(())
+}
+
+async fn finish(
+    library: &Library,
+    db: &SqlitePool,
+    job: &Job,
+    partial: &Path,
+    outcome: Outcome,
+) -> anyhow::Result<()> {
+    // So that a clean-up does not remove the original in between.
+    let _files = library.files.lock().await;
+    let (state, size, error) = match outcome {
+        Outcome::Ready(size) => ("ready", Some(size), None),
+        Outcome::Failed(reason) => ("failed", None, Some(reason)),
+    };
+    let mut db = db.begin_with("BEGIN IMMEDIATE").await?;
+    let updated = sqlx::query(
+        "UPDATE small_files SET state = ?, size = ?, error = ?
+         WHERE audio_file_id = ? AND state = 'waiting'",
+    )
+    .bind(state)
+    .bind(size)
+    .bind(error)
+    .bind(&job.id)
+    .execute(&mut *db)
+    .await?;
+    if size.is_none() {
+        db.commit().await?;
+        return Ok(());
+    }
+    if updated.rows_affected() == 0 {
+        // Stopped or deleted in the meantime.
+        fs::remove_file(partial).await?;
+        return Ok(());
+    }
+    let target = library.small_path(&job.sha256);
+    let folder = target.parent().context("a file is in a folder")?;
+    fs::create_dir_all(folder).await?;
+    fs::rename(partial, &target).await?;
+    fs::File::open(folder).await?.sync_all().await?;
+    db.commit().await?;
+    Ok(())
+}
+
+/// After a start: removes unfinished files, and plans to make missing ones again.
+async fn tidy(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
+    let mut entries = fs::read_dir(library.dir.join("small")).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.path().extension().is_some_and(|end| end == "partial") {
+            fs::remove_file(entry.path()).await?;
+        }
+    }
+    let ready: Vec<(String, String)> = sqlx::query_as(
+        "SELECT audio_file_id, sha256 FROM small_files
+         JOIN audio_files ON audio_files.id = audio_file_id WHERE state = 'ready'",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, sha256) in ready {
+        match fs::metadata(library.small_path(&sha256)).await {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                sqlx::query(
+                    "UPDATE small_files SET state = 'waiting', size = NULL WHERE audio_file_id = ?",
+                )
+                .bind(id)
+                .execute(db)
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Puts a new album's large songs on the list.
+pub async fn request_release(db: &mut SqliteConnection, release_id: &str) -> sqlx::Result<()> {
+    let sql = format!(
+        "INSERT INTO small_files (audio_file_id)
+         SELECT DISTINCT audio_files.id FROM release_tracks
+         JOIN recordings ON recordings.id = recording_id
+         JOIN audio_files ON audio_files.id = recordings.audio_file_id
+         WHERE release_id = ? AND {WORTHWHILE}
+         ON CONFLICT DO NOTHING"
+    );
+    sqlx::query(AssertSqlSafe(sql))
+        .bind(release_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Puts all large songs without a copy on the list, also those that failed.
+pub async fn request_all(db: &SqlitePool) -> sqlx::Result<()> {
+    let sql = format!(
+        "INSERT INTO small_files (audio_file_id)
+         SELECT id FROM audio_files
+         WHERE id IN (SELECT audio_file_id FROM recordings) AND {WORTHWHILE}
+         ON CONFLICT DO UPDATE SET state = 'waiting', error = NULL WHERE state = 'failed'"
+    );
+    sqlx::query(AssertSqlSafe(sql)).execute(db).await?;
+    Ok(())
+}

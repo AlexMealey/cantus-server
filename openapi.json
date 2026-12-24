@@ -1424,6 +1424,60 @@
         }
       }
     },
+    "/api/v1/media/small/{id}": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Stream the smaller copy of a song",
+        "description": "Only for songs with a `small_size`. Supports byte ranges.",
+        "operationId": "getSmallAudio",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The same as for the original",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "From `/me/media-token`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The whole file",
+            "content": {
+              "audio/ogg": {}
+            }
+          },
+          "206": {
+            "description": "The requested range",
+            "content": {
+              "audio/ogg": {}
+            }
+          },
+          "4XX": {
+            "description": "Invalid token or no such file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/parties": {
       "get": {
         "tags": [
@@ -2929,6 +2983,105 @@
         }
       }
     },
+    "/api/v1/small-files": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Get the progress of making smaller files",
+        "operationId": "getSmallFiles",
+        "responses": {
+          "200": {
+            "description": "Counts of songs in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmallFiles"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Make smaller files for all large songs that have none",
+        "description": "Continues in the background, also after a restart.",
+        "operationId": "makeSmallFiles",
+        "responses": {
+          "200": {
+            "description": "They are waiting now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SmallFiles"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not available, or not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Stop making smaller files",
+        "description": "Forgets all songs that are waiting. Finished files stay.",
+        "operationId": "stopSmallFiles",
+        "responses": {
+          "204": {
+            "description": "Nothing is waiting any more"
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/tag-search": {
       "get": {
         "tags": [
@@ -3725,6 +3878,14 @@
             "type": "integer",
             "format": "int64",
             "description": "Bytes"
+          },
+          "small_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes of the smaller copy at `/media/small/{id}`, once there is one"
           }
         }
       },
@@ -4621,6 +4782,10 @@
               "tracks"
             ],
             "properties": {
+              "make_smaller": {
+                "type": "boolean",
+                "description": "Also make smaller copies of songs with a `smaller_size`, in the background"
+              },
               "tracks": {
                 "type": "array",
                 "items": {
@@ -6032,6 +6197,51 @@
           }
         }
       },
+      "SmallFiles": {
+        "type": "object",
+        "required": [
+          "available",
+          "missing",
+          "waiting",
+          "ready",
+          "failed",
+          "size",
+          "original_size"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether this server can make them"
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Large songs that nobody asked a copy of"
+          },
+          "original_size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes of the originals of these copies"
+          },
+          "ready": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes that the copies use"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "Song": {
         "type": "object",
         "description": "A song outside the context of one album.",
@@ -6436,6 +6646,14 @@
           "size": {
             "type": "integer",
             "format": "int64"
+          },
+          "smaller_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "About how large a smaller copy would be. Missing if it is not worth making\none, there is one already, or this server cannot."
           },
           "state": {
             "$ref": "#/components/schemas/UploadState"

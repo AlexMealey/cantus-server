@@ -22,7 +22,10 @@ use super::{
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::{hex, history, search},
+    library::{
+        hex, history, search,
+        small::{self, SIZE as SMALL_SIZE},
+    },
 };
 
 #[derive(Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
@@ -39,6 +42,8 @@ pub struct AudioInfo {
     sample_rate: i64,
     channels: i64,
     bit_depth: Option<i64>,
+    /// Bytes of the smaller copy at `/media/small/{id}`, once there is one
+    small_size: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -283,6 +288,9 @@ pub struct NewRelease {
     #[serde(flatten)]
     info: ReleaseInfo,
     tracks: Vec<NewTrack>,
+    /// Also make smaller copies of songs with a `smaller_size`, in the background
+    #[serde(default)]
+    make_smaller: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -402,8 +410,12 @@ pub async fn create_release(
         add_track(&mut db, &user, &release_id, track).await?;
     }
     search::index_release(&mut db, &release_id).await?;
+    if input.make_smaller && state.small.available {
+        small::request_release(&mut db, &release_id).await?;
+    }
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
+    state.small.wake();
     Ok(Json(details))
 }
 
@@ -518,7 +530,7 @@ pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<Release
                  WHERE recording_id = recordings.id ORDER BY position)) AS artists,
             json_object('id', audio_files.id, 'format', format, 'size', size,
                 'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
-                'channels', channels, 'bit_depth', bit_depth) AS audio,
+                'channels', channels, 'bit_depth', bit_depth, 'small_size', {SMALL_SIZE}) AS audio,
             {TAGS} AS tags
          FROM release_tracks
          JOIN recordings ON recordings.id = recording_id

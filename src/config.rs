@@ -23,6 +23,8 @@ pub struct Config {
     /// Docker's default 10 second kill timeout.
     pub shutdown_grace: Duration,
     pub services: Services,
+    /// The program that makes smaller files
+    pub ffmpeg: String,
 }
 
 /// Where to look up music. Mirrors work too.
@@ -92,6 +94,7 @@ impl Config {
                 Some("true") => true,
                 Some(_) => bail!("CANTUS_BEHIND_PROXY must be true or false"),
             },
+            ffmpeg: get("CANTUS_FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
             shutdown_grace: Duration::from_secs(8),
             services: Services {
                 musicbrainz: service("CANTUS_MUSICBRAINZ_URL", "https://musicbrainz.org/ws/2")?,

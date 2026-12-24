@@ -115,6 +115,36 @@ pub async fn audio(
     serve(state.library.audio_path(&sha256, &format), mime, request).await
 }
 
+/// Stream the smaller copy of a song
+///
+/// Only for songs with a `small_size`. Supports byte ranges.
+#[utoipa::path(
+    get, path = "/media/small/{id}", operation_id = "getSmallAudio", tag = "media",
+    params(("id" = String, Path, description = "The same as for the original"), Access),
+    responses(
+        (status = 200, description = "The whole file", content_type = "audio/ogg"),
+        (status = 206, description = "The requested range", content_type = "audio/ogg"),
+        (status = "4XX", body = ErrorBody, description = "Invalid token or no such file"),
+    )
+)]
+pub async fn small(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(access): Query<Access>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    authorize(&state, &access).await?;
+    let sha256: String = sqlx::query_scalar(
+        "SELECT sha256 FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
+         WHERE audio_file_id = ? AND state = 'ready'",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    serve(state.library.small_path(&sha256), "audio/ogg", request).await
+}
+
 /// Get a cover image
 #[utoipa::path(
     get, path = "/media/images/{id}", operation_id = "getImage", tag = "media",

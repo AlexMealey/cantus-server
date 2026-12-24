@@ -27,7 +27,10 @@ use super::{
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::audio::{self, InspectError},
+    library::{
+        audio::{self, InspectError},
+        small::{BYTES_PER_MS, SIZE as SMALL_SIZE, WORTHWHILE},
+    },
 };
 
 const MAX_SIZE: u64 = 1024 * 1024 * 1024;
@@ -73,6 +76,9 @@ pub struct Upload {
     audio: Option<AudioInfo>,
     /// The song that already has exactly this audio. Publishing links to it.
     existing: Option<Existing>,
+    /// About how large a smaller copy would be. Missing if it is not worth making
+    /// one, there is one already, or this server cannot.
+    smaller_size: Option<i64>,
 }
 
 fn check_version(headers: &HeaderMap) -> Result<(), ApiError> {
@@ -425,13 +431,27 @@ pub async fn get_upload(
     let mut db = state.db.acquire().await?;
     let (audio, existing) = match &upload.audio_file_id {
         Some(file) => (
-            sqlx::query_as("SELECT * FROM audio_files WHERE id = ?")
-                .bind(file)
-                .fetch_optional(&mut *db)
-                .await?,
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT *, {SMALL_SIZE} AS small_size FROM audio_files WHERE id = ?"
+            )))
+            .bind(file)
+            .fetch_optional(&mut *db)
+            .await?,
             find_existing(&mut db, file).await?,
         ),
         None => (None, None),
+    };
+    let smaller_size = match &upload.audio_file_id {
+        Some(file) if state.small.available => {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT duration_ms * {BYTES_PER_MS} FROM audio_files WHERE id = ? AND {WORTHWHILE}
+                 AND id NOT IN (SELECT audio_file_id FROM small_files)"
+            )))
+            .bind(file)
+            .fetch_optional(&mut *db)
+            .await?
+        }
+        _ => None,
     };
     Ok(Json(Upload {
         id: upload.id,
@@ -442,6 +462,7 @@ pub async fn get_upload(
         error: upload.error,
         audio,
         existing,
+        smaller_size,
     }))
 }
 

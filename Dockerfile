@@ -12,11 +12,33 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && install -D target/release/cantus-server /out/cantus-server \
     && mkdir /out/data
 
+# Debian's ffmpeg package brings 470 MB of video support. This one only reads the
+# formats that Cantus accepts and writes Opus. A change in small.rs may need more parts.
+FROM debian:trixie-slim AS ffmpeg
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends dpkg-dev gcc libc6-dev libopus-dev make nasm pkg-config
+WORKDIR /build
+RUN apt-get source ffmpeg \
+    && cd ffmpeg-*/ \
+    && ./configure --disable-everything --disable-autodetect --disable-doc --disable-debug \
+        --disable-network --disable-ffplay --disable-ffprobe --disable-avdevice --disable-swscale \
+        --enable-libopus --enable-protocol=file \
+        --enable-demuxer=flac,mp3,mov --enable-parser=flac,mpegaudio,aac \
+        --enable-decoder=flac,mp3float,mp3,aac \
+        --enable-encoder=libopus --enable-muxer=ogg \
+        --enable-filter=aresample,aformat,anull \
+        --pkg-config-flags=--static --extra-ldflags=-static \
+    && make -j"$(nproc)" ffmpeg \
+    && strip ffmpeg \
+    && install -D ffmpeg /out/ffmpeg
+
 FROM debian:trixie-slim
 # The certificates are for looking up music online.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin cantus
+COPY --from=ffmpeg /out/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=build /out/cantus-server /usr/local/bin/cantus-server
 # A new named volume mounted here inherits this ownership.
 COPY --from=build --chown=cantus:cantus /out/data /data

@@ -9,6 +9,7 @@ mod media;
 mod party;
 mod playlists;
 mod related;
+mod small;
 mod songs;
 mod system;
 mod tagging;
@@ -30,6 +31,7 @@ pub struct AppState {
     pub db: SqlitePool,
     pub server: system::ServerInfo,
     pub library: Arc<Library>,
+    pub small: Arc<Smaller>,
     pub lookup: Arc<Lookup>,
     pub backups: Arc<Backups>,
     pub limiter: Arc<Limiter>,
@@ -47,7 +49,7 @@ pub use system::ServerInfo;
 use crate::{
     auth::{limiter::Limiter, now},
     backup::Backups,
-    library::Library,
+    library::{Library, small::Smaller},
     lookup::Lookup,
 };
 
@@ -100,6 +102,11 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(system::get_health))
         .routes(routes!(system::get_server))
         .routes(routes!(system::get_backup))
+        .routes(routes!(
+            small::get_small_files,
+            small::make_small_files,
+            small::stop_small_files
+        ))
         .routes(routes!(auth::set_up))
         .routes(routes!(auth::login))
         .routes(routes!(auth::refresh))
@@ -180,6 +187,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(party::join_party))
         .routes(routes!(media::media_token))
         .routes(routes!(media::audio))
+        .routes(routes!(media::small))
         .routes(routes!(media::image));
     OpenApiRouter::with_openapi(ApiDoc::openapi()).nest("/api/v1", v1)
 }

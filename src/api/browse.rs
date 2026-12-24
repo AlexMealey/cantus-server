@@ -54,7 +54,8 @@ pub const SONG: &str = "SELECT recordings.id AS recording_id, recordings.title A
         ORDER BY kind = 'compilation', releases.created_at, releases.id LIMIT 1) AS album,
     (SELECT json_object('id', id, 'format', format, 'size', size,
         'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
-        'channels', channels, 'bit_depth', bit_depth)
+        'channels', channels, 'bit_depth', bit_depth, 'small_size',
+        (SELECT small_files.size FROM small_files WHERE small_files.audio_file_id = audio_files.id))
         FROM audio_files WHERE audio_files.id = audio_file_id) AS audio
     FROM recordings";
 
