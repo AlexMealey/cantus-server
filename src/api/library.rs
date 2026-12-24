@@ -20,7 +20,7 @@ use super::{
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::hex,
+    library::{hex, search},
 };
 
 #[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
@@ -45,7 +45,7 @@ pub struct ArtistRef {
     name: String,
 }
 
-type Artists = SqlJson<Vec<ArtistRef>>;
+pub type Artists = SqlJson<Vec<ArtistRef>>;
 
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 pub struct Existing {
@@ -87,7 +87,7 @@ pub struct Release {
 }
 
 /// The columns of `Release`, for a query on `releases`.
-const RELEASE: &str = "SELECT releases.*,
+pub const RELEASE: &str = "SELECT releases.*,
     (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
         (SELECT artists.id, artists.name FROM release_credits
          JOIN artists ON artists.id = artist_id
@@ -132,6 +132,16 @@ pub struct Paging {
     /// 1 to 200, 100 if left out
     limit: Option<i64>,
     offset: Option<i64>,
+}
+
+impl Paging {
+    /// Limit and offset
+    pub fn values(&self) -> (i64, i64) {
+        (
+            self.limit.unwrap_or(100).clamp(1, 200),
+            self.offset.unwrap_or(0).max(0),
+        )
+    }
 }
 
 pub async fn find_existing(
@@ -242,7 +252,7 @@ pub struct NewTrack {
     artists: Vec<String>,
 }
 
-fn text(value: &str, what: &str) -> Result<String, ApiError> {
+pub fn text(value: &str, what: &str) -> Result<String, ApiError> {
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     match value.chars().count() {
         0 => Err(ApiError::invalid(format!("Enter {what}."))),
@@ -357,6 +367,7 @@ pub async fn create_release(
     for track in &input.tracks {
         add_track(&mut db, &user, &release_id, track).await?;
     }
+    search::index_release(&mut db, &release_id).await?;
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
     Ok(Json(details))
@@ -465,10 +476,11 @@ pub async fn list_releases(
     _: CurrentUser,
     Query(paging): Query<Paging>,
 ) -> Result<Json<ReleasePage>, ApiError> {
+    let (limit, offset) = paging.values();
     let sql = format!("{RELEASE} ORDER BY created_at DESC, id LIMIT ? OFFSET ?");
     let items = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(paging.limit.unwrap_or(100).clamp(1, 200))
-        .bind(paging.offset.unwrap_or(0).max(0))
+        .bind(limit)
+        .bind(offset)
         .fetch_all(&state.db)
         .await?;
     let total = sqlx::query_scalar("SELECT count(*) FROM releases")
@@ -498,7 +510,8 @@ pub async fn get_release(
 
 /// Delete an album
 ///
-/// Songs that are also on another album stay. The rest are deleted for good.
+/// Songs that are also on another album stay. The rest are deleted for good,
+/// also from playlists.
 #[utoipa::path(
     delete, path = "/releases/{id}", operation_id = "deleteRelease", tag = "library",
     security(("bearer" = [])),
@@ -522,6 +535,11 @@ pub async fn delete_release(
     if owner != user.account.id || user.require(Permission::Upload).is_err() {
         user.require(Permission::DeleteAny)?;
     }
+    let songs: Vec<String> =
+        sqlx::query_scalar("SELECT recording_id FROM release_tracks WHERE release_id = ?")
+            .bind(&id)
+            .fetch_all(&mut *db)
+            .await?;
     sqlx::query("DELETE FROM releases WHERE id = ?")
         .bind(&id)
         .execute(&mut *db)
@@ -532,6 +550,7 @@ pub async fn delete_release(
     )
     .execute(&mut *db)
     .await?;
+    search::index_songs(&mut db, &songs).await?;
     db.commit().await?;
     state.clean_up().await;
     Ok(StatusCode::NO_CONTENT)

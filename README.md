@@ -57,6 +57,12 @@ deletes its songs, unless another album uses them.
 Back up the whole data directory. The files in `music/` have no readable names
 without the database.
 
+## Playlists
+
+A playlist belongs to one person, who can share it with others for listening or
+for editing its songs. Nobody else can see it, not even administrators. To make
+sharing possible, everyone with an account can see the usernames of the others.
+
 ## Deployment
 
 Needs Docker with Compose, a domain that points to the machine, and ports 80

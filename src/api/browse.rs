@@ -1,0 +1,224 @@
+use axum::{
+    Json,
+    extract::{Path, State},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{AssertSqlSafe, types::Json as SqlJson};
+use utoipa::{IntoParams, ToSchema};
+
+use super::{
+    AppState,
+    extract::Query,
+    library::{ArtistRef, Artists, AudioInfo, Paging, RELEASE, Release},
+};
+use crate::{
+    auth::session::CurrentUser,
+    error::{ApiError, ErrorBody},
+    library::search,
+};
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct SongAlbum {
+    id: String,
+    title: String,
+    cover_id: Option<String>,
+}
+
+/// A song outside the context of one album.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct Song {
+    recording_id: String,
+    title: String,
+    #[schema(value_type = Vec<ArtistRef>)]
+    artists: Artists,
+    /// The album it is shown with, if it is on several
+    #[schema(value_type = SongAlbum)]
+    album: SqlJson<SongAlbum>,
+    #[schema(value_type = AudioInfo)]
+    audio: SqlJson<AudioInfo>,
+}
+
+/// The columns of `Song`, for a query on `recordings`.
+pub const SONG: &str = "SELECT recordings.id AS recording_id, recordings.title AS title,
+    (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
+        (SELECT artists.id, artists.name FROM recording_credits
+         JOIN artists ON artists.id = artist_id
+         WHERE recording_id = recordings.id ORDER BY position)) AS artists,
+    (SELECT json_object('id', releases.id, 'title', releases.title, 'cover_id', cover_id)
+        FROM release_tracks JOIN releases ON releases.id = release_id
+        WHERE release_tracks.recording_id = recordings.id
+        ORDER BY kind = 'compilation', releases.created_at, releases.id LIMIT 1) AS album,
+    (SELECT json_object('id', id, 'format', format, 'size', size,
+        'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
+        'channels', channels, 'bit_depth', bit_depth)
+        FROM audio_files WHERE audio_files.id = audio_file_id) AS audio
+    FROM recordings";
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct Artist {
+    id: String,
+    name: String,
+    /// Albums credited to this artist
+    release_count: i64,
+    song_count: i64,
+}
+
+const ARTIST: &str = "SELECT artists.id, artists.name,
+    (SELECT count(*) FROM release_credits WHERE artist_id = artists.id) AS release_count,
+    (SELECT count(*) FROM recording_credits WHERE artist_id = artists.id) AS song_count
+    FROM artists";
+
+#[derive(Serialize, ToSchema)]
+pub struct ArtistPage {
+    items: Vec<Artist>,
+    total: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ArtistDetails {
+    artist: Artist,
+    /// Newest first
+    releases: Vec<Release>,
+    /// Other people's albums with songs of this artist
+    appears_on: Vec<Release>,
+    /// At most 500
+    songs: Vec<Song>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SearchResults {
+    artists: Vec<Artist>,
+    releases: Vec<Release>,
+    songs: Vec<Song>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SearchQuery {
+    /// Words, or beginnings of words. Accents and case do not matter.
+    q: String,
+}
+
+/// Search artists, albums and songs
+///
+/// Returns the best 20 artists, 20 albums and 50 songs.
+#[utoipa::path(
+    get, path = "/search", operation_id = "search", tag = "library",
+    security(("bearer" = [])),
+    params(SearchQuery),
+    responses((status = 200, body = SearchResults, description = "Best matches first"))
+)]
+pub async fn search(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Query(input): Query<SearchQuery>,
+) -> Result<Json<SearchResults>, ApiError> {
+    let Some(query) = search::query(&input.q) else {
+        return Ok(Json(SearchResults {
+            artists: vec![],
+            releases: vec![],
+            songs: vec![],
+        }));
+    };
+    let ranked = |select: &str, table: &str, kind: &str, limit: i64| {
+        AssertSqlSafe(format!(
+            "{select} JOIN (SELECT id AS found, bm25(search, 0, 0, 10, 1) AS score FROM search
+             WHERE search MATCH ? AND kind = '{kind}' ORDER BY score LIMIT {limit})
+             ON found = {table}.id ORDER BY score, {table}.id"
+        ))
+    };
+    let mut db = state.db.acquire().await?;
+    Ok(Json(SearchResults {
+        artists: sqlx::query_as(ranked(ARTIST, "artists", "artist", 20))
+            .bind(&query)
+            .fetch_all(&mut *db)
+            .await?,
+        releases: sqlx::query_as(ranked(RELEASE, "releases", "album", 20))
+            .bind(&query)
+            .fetch_all(&mut *db)
+            .await?,
+        songs: sqlx::query_as(ranked(SONG, "recordings", "song", 50))
+            .bind(&query)
+            .fetch_all(&mut *db)
+            .await?,
+    }))
+}
+
+/// List artists by name
+#[utoipa::path(
+    get, path = "/artists", operation_id = "listArtists", tag = "library",
+    security(("bearer" = [])),
+    params(Paging),
+    responses((status = 200, body = ArtistPage, description = "One page of artists"))
+)]
+pub async fn list_artists(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Query(paging): Query<Paging>,
+) -> Result<Json<ArtistPage>, ApiError> {
+    let (limit, offset) = paging.values();
+    let items = sqlx::query_as(AssertSqlSafe(format!(
+        "{ARTIST} ORDER BY key LIMIT ? OFFSET ?"
+    )))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await?;
+    let total = sqlx::query_scalar("SELECT count(*) FROM artists")
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(ArtistPage { items, total }))
+}
+
+/// Get an artist with albums and songs
+#[utoipa::path(
+    get, path = "/artists/{id}", operation_id = "getArtist", tag = "library",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    responses(
+        (status = 200, body = ArtistDetails, description = "The artist"),
+        (status = 404, body = ErrorBody, description = "No such artist"),
+    )
+)]
+pub async fn get_artist(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<ArtistDetails>, ApiError> {
+    let mut db = state.db.acquire().await?;
+    let artist = sqlx::query_as(AssertSqlSafe(format!("{ARTIST} WHERE artists.id = ?")))
+        .bind(&id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let releases = sqlx::query_as(AssertSqlSafe(format!(
+        "{RELEASE} WHERE id IN (SELECT release_id FROM release_credits WHERE artist_id = ?)
+         ORDER BY year DESC, created_at DESC, id"
+    )))
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
+    let appears_on = sqlx::query_as(AssertSqlSafe(format!(
+        "{RELEASE} WHERE id IN (SELECT release_id FROM release_tracks
+            JOIN recording_credits USING (recording_id) WHERE artist_id = ?1)
+         AND id NOT IN (SELECT release_id FROM release_credits WHERE artist_id = ?1)
+         ORDER BY year DESC, created_at DESC, id"
+    )))
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
+    let songs = sqlx::query_as(AssertSqlSafe(format!(
+        "{SONG} WHERE recordings.id IN
+            (SELECT recording_id FROM recording_credits WHERE artist_id = ?)
+         ORDER BY recordings.title COLLATE NOCASE, recordings.id LIMIT 500"
+    )))
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(Json(ArtistDetails {
+        artist,
+        releases,
+        appears_on,
+        songs,
+    }))
+}

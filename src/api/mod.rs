@@ -1,7 +1,9 @@
 mod auth;
+mod browse;
 mod extract;
 mod library;
 mod media;
+mod playlists;
 mod system;
 pub mod uploads;
 mod users;
@@ -93,6 +95,26 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(library::create_image))
         .routes(routes!(library::list_releases, library::create_release))
         .routes(routes!(library::get_release, library::delete_release))
+        .routes(routes!(browse::search))
+        .routes(routes!(browse::list_artists))
+        .routes(routes!(browse::get_artist))
+        .routes(routes!(
+            playlists::list_playlists,
+            playlists::create_playlist
+        ))
+        .routes(routes!(
+            playlists::get_playlist,
+            playlists::update_playlist,
+            playlists::delete_playlist
+        ))
+        .routes(routes!(playlists::add_songs))
+        .routes(routes!(playlists::remove_song))
+        .routes(routes!(playlists::move_song))
+        .routes(routes!(playlists::list_people))
+        .routes(routes!(
+            playlists::share_playlist,
+            playlists::unshare_playlist
+        ))
         .routes(routes!(media::media_token))
         .routes(routes!(media::audio))
         .routes(routes!(media::image));

@@ -1,6 +1,7 @@
 //! Files on disk, and keeping them in step with the database.
 
 pub mod audio;
+pub mod search;
 pub mod token;
 
 use std::{
@@ -144,6 +145,8 @@ impl Library {
         )
         .execute(db)
         .await?;
+
+        search::prune(&mut *db.acquire().await?).await?;
 
         for path in stale {
             match tokio::fs::remove_file(&path).await {

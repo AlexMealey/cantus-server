@@ -9,6 +9,99 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/artists": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List artists by name",
+        "operationId": "listArtists",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, 100 if left out",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of artists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtistPage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/artists/{id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get an artist with albums and songs",
+        "operationId": "getArtist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The artist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtistDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such artist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "tags": [
@@ -666,6 +759,516 @@
         }
       }
     },
+    "/api/v1/people": {
+      "get": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "List people to share with",
+        "operationId": "listPeople",
+        "responses": {
+          "200": {
+            "description": "Everyone else with an active account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Person"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists": {
+      "get": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "List your playlists and those shared with you",
+        "operationId": "listPlaylists",
+        "responses": {
+          "200": {
+            "description": "Last changed first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Playlist"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Create an empty playlist",
+        "operationId": "createPlaylist",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPlaylist"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Playlist"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists/{id}": {
+      "get": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Get a playlist with its songs",
+        "operationId": "getPlaylist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaylistDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such playlist, or not shared with you",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Delete a playlist",
+        "operationId": "deletePlaylist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted; its songs stay in the library"
+          },
+          "4XX": {
+            "description": "Not yours, or no such playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Change a playlist's name, description or colour",
+        "operationId": "updatePlaylist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePlaylist"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Playlist"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Invalid, not yours, or no such playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists/{id}/shares/{user_id}": {
+      "put": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Share a playlist with someone, or change what they may do",
+        "operationId": "sharePlaylist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewShare"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Shared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Playlist"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not yours, or no such playlist or person",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Stop sharing with someone, or leave a playlist shared with you",
+        "operationId": "unsharePlaylist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Not shared with them any more"
+          },
+          "4XX": {
+            "description": "Not yours, or no such playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists/{id}/songs": {
+      "post": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Add songs to the end of a playlist",
+        "description": "Songs that are already on it, or no longer exist, are skipped.",
+        "operationId": "addPlaylistSongs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddSongs"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddedSongs"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not editable by you, full, or no such playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists/{id}/songs/{recording_id}": {
+      "delete": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Remove a song from a playlist",
+        "operationId": "removePlaylistSong",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recording_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "It is not on the playlist any more"
+          },
+          "4XX": {
+            "description": "Not editable by you, or no such playlist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/playlists/{id}/songs/{recording_id}/position": {
+      "put": {
+        "tags": [
+          "playlists"
+        ],
+        "summary": "Move a song within a playlist",
+        "description": "Naming a neighbour instead of a number keeps this correct while others edit.",
+        "operationId": "movePlaylistSong",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "recording_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveSong"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Moved"
+          },
+          "4XX": {
+            "description": "Not editable by you, or a song is not on it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/releases": {
       "get": {
         "tags": [
@@ -807,7 +1410,7 @@
           "library"
         ],
         "summary": "Delete an album",
-        "description": "Songs that are also on another album stay. The rest are deleted for good.",
+        "description": "Songs that are also on another album stay. The rest are deleted for good,\nalso from playlists.",
         "operationId": "deleteRelease",
         "parameters": [
           {
@@ -829,6 +1432,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/search": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Search artists, albums and songs",
+        "description": "Returns the best 20 artists, 20 albums and 50 songs.",
+        "operationId": "search",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words, or beginnings of words. Accents and case do not matter.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Best matches first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResults"
                 }
               }
             }
@@ -1275,6 +1916,15 @@
           }
         }
       },
+      "Access": {
+        "type": "string",
+        "description": "What the signed-in person may do. Editors change songs; only the owner\nchanges details and sharing.",
+        "enum": [
+          "view",
+          "edit",
+          "owner"
+        ]
+      },
       "Account": {
         "type": "object",
         "required": [
@@ -1336,6 +1986,113 @@
           },
           "username": {
             "type": "string"
+          }
+        }
+      },
+      "AddSongs": {
+        "type": "object",
+        "required": [
+          "recording_ids"
+        ],
+        "properties": {
+          "recording_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AddedSongs": {
+        "type": "object",
+        "required": [
+          "added"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "description": "How many were new to the playlist",
+            "minimum": 0
+          }
+        }
+      },
+      "Artist": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "release_count",
+          "song_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "release_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Albums credited to this artist"
+          },
+          "song_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ArtistDetails": {
+        "type": "object",
+        "required": [
+          "artist",
+          "releases",
+          "appears_on",
+          "songs"
+        ],
+        "properties": {
+          "appears_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            },
+            "description": "Other people's albums with songs of this artist"
+          },
+          "artist": {
+            "$ref": "#/components/schemas/Artist"
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            },
+            "description": "Newest first"
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            },
+            "description": "At most 500"
+          }
+        }
+      },
+      "ArtistPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Artist"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -1670,6 +2427,18 @@
           }
         }
       },
+      "MoveSong": {
+        "type": "object",
+        "properties": {
+          "after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The song it should follow; `null` moves it to the start"
+          }
+        }
+      },
       "NewImage": {
         "type": "object",
         "required": [
@@ -1699,6 +2468,17 @@
             "type": "string"
           },
           "token": {
+            "type": "string"
+          }
+        }
+      },
+      "NewPlaylist": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
             "type": "string"
           }
         }
@@ -1746,6 +2526,17 @@
           }
         }
       },
+      "NewShare": {
+        "type": "object",
+        "required": [
+          "can_edit"
+        ],
+        "properties": {
+          "can_edit": {
+            "type": "boolean"
+          }
+        }
+      },
       "NewTrack": {
         "type": "object",
         "required": [
@@ -1790,6 +2581,109 @@
           "create_party",
           "manage_users"
         ]
+      },
+      "Person": {
+        "type": "object",
+        "required": [
+          "id",
+          "username"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "Playlist": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "owner",
+          "access",
+          "shares",
+          "track_count",
+          "duration_ms",
+          "cover_ids",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "accent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#rrggbb`"
+          },
+          "access": {
+            "$ref": "#/components/schemas/Access"
+          },
+          "cover_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Up to four different covers of its songs"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "description": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "$ref": "#/components/schemas/Person"
+          },
+          "shares": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Share"
+            }
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PlaylistDetails": {
+        "type": "object",
+        "required": [
+          "playlist",
+          "songs"
+        ],
+        "properties": {
+          "playlist": {
+            "$ref": "#/components/schemas/Playlist"
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            },
+            "description": "In playing order"
+          }
+        }
       },
       "RefreshRequest": {
         "type": "object",
@@ -1918,6 +2812,34 @@
           "listener"
         ]
       },
+      "SearchResults": {
+        "type": "object",
+        "required": [
+          "artists",
+          "releases",
+          "songs"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Artist"
+            }
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            }
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            }
+          }
+        }
+      },
       "ServerInfo": {
         "type": "object",
         "required": [
@@ -1968,6 +2890,21 @@
           }
         }
       },
+      "Share": {
+        "type": "object",
+        "required": [
+          "user",
+          "can_edit"
+        ],
+        "properties": {
+          "can_edit": {
+            "type": "boolean"
+          },
+          "user": {
+            "$ref": "#/components/schemas/Person"
+          }
+        }
+      },
       "SignedIn": {
         "type": "object",
         "description": "Tokens for one device. Keep the refresh token secret and store it safely.",
@@ -1993,6 +2930,59 @@
           },
           "user": {
             "$ref": "#/components/schemas/Account"
+          }
+        }
+      },
+      "Song": {
+        "type": "object",
+        "description": "A song outside the context of one album.",
+        "required": [
+          "recording_id",
+          "title",
+          "artists",
+          "album",
+          "audio"
+        ],
+        "properties": {
+          "album": {
+            "$ref": "#/components/schemas/SongAlbum",
+            "description": "The album it is shown with, if it is on several"
+          },
+          "artists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArtistRef"
+            }
+          },
+          "audio": {
+            "$ref": "#/components/schemas/AudioInfo"
+          },
+          "recording_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "SongAlbum": {
+        "type": "object",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "cover_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
           }
         }
       },
@@ -2034,6 +3024,31 @@
           },
           "title": {
             "type": "string"
+          }
+        }
+      },
+      "UpdatePlaylist": {
+        "type": "object",
+        "description": "Fields that are left out stay as they are.",
+        "properties": {
+          "accent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`#rrggbb`, or empty for none"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

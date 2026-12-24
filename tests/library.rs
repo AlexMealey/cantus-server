@@ -524,3 +524,238 @@ async fn streaming_supports_ranges_and_ends_with_the_session() {
         401
     );
 }
+
+fn titles(list: &Value) -> Vec<&str> {
+    let list = list.as_array().unwrap().iter();
+    list.map(|item| item["title"].as_str().unwrap()).collect()
+}
+
+impl Server {
+    async fn get(&self, device: &Device, path: &str) -> Value {
+        let (status, body) = self.call("GET", path, &device.access, Value::Null).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    /// An album of three songs; returns it and the songs' IDs.
+    async fn album(&self, device: &Device) -> (Value, Vec<String>) {
+        let mut uploads = Vec::new();
+        for name in ["tone.flac", "tone.mp3", "tone.m4a"] {
+            uploads.push(self.upload(device, name).await);
+        }
+        let songs = ["Déjà Vu", "Back in Time", "NOT \"Alone\""];
+        let tracks: Vec<_> = uploads.iter().zip(songs).collect();
+        let (status, album) = self.publish(device, "First Light", &tracks).await;
+        assert_eq!(status, 200, "{album}");
+        let ids = album["tracks"].as_array().unwrap().iter();
+        let ids = ids.map(|track| track["recording_id"].as_str().unwrap().to_owned());
+        let ids = ids.collect();
+        (album, ids)
+    }
+}
+
+#[tokio::test]
+async fn search_ignores_accents_and_follows_changes() {
+    let (server, root) = Server::new().await;
+    let (album, songs) = server.album(&root).await;
+
+    let found = server.get(&root, "/search?q=DEJA").await;
+    assert_eq!(titles(&found["songs"]), ["Déjà Vu"]);
+    assert_eq!(found["songs"][0]["album"]["title"], "First Light");
+    assert_eq!(found["songs"][0]["audio"]["format"], "flac");
+    assert_eq!(found["releases"], json!([]));
+
+    // Words may come from the song, its artist and its album.
+    let found = server.get(&root, "/search?q=bac%20test%20light").await;
+    assert_eq!(titles(&found["songs"]), ["Back in Time"]);
+    let found = server.get(&root, "/search?q=arti").await;
+    assert_eq!(found["artists"][0]["name"], "test artist");
+    assert_eq!(found["artists"][0]["song_count"], 3);
+    assert_eq!(titles(&found["releases"]), ["First Light"]);
+
+    // Search operators are ordinary text.
+    for query in ["NOT%20%22alone", "%22", "*", "a%20OR", "name:x", "(", ""] {
+        server.get(&root, &format!("/search?q={query}")).await;
+    }
+    let found = server.get(&root, "/search?q=NOT%20%22alone").await;
+    assert_eq!(titles(&found["songs"]), ["NOT \"Alone\""]);
+
+    // One song is also on a second album, so it survives the first.
+    let again = server.upload(&root, "tone.flac").await;
+    let (_, second) = server.publish(&root, "Best Of", &[(&again, "x")]).await;
+    assert_eq!(second["tracks"][0]["recording_id"], songs[0].as_str());
+    let found = server.get(&root, "/search?q=best%20vu").await;
+    assert_eq!(titles(&found["songs"]), ["Déjà Vu"]);
+    assert_eq!(server.delete(&root, &album).await, 204);
+    let found = server.get(&root, "/search?q=light").await;
+    assert_eq!(found["songs"], json!([]));
+    assert_eq!(found["releases"], json!([]));
+    let found = server.get(&root, "/search?q=deja").await;
+    assert_eq!(found["songs"][0]["album"]["title"], "Best Of");
+}
+
+#[tokio::test]
+async fn artist_pages_list_albums_and_songs() {
+    let (server, root) = Server::new().await;
+    server.album(&root).await;
+    let page = server.get(&root, "/artists").await;
+    assert_eq!(page["total"], 1);
+    let id = page["items"][0]["id"].as_str().unwrap();
+    let artist = server.get(&root, &format!("/artists/{id}")).await;
+    assert_eq!(titles(&artist["releases"]), ["First Light"]);
+    assert_eq!(artist["appears_on"], json!([]));
+    let songs = ["Back in Time", "Déjà Vu", "NOT \"Alone\""];
+    assert_eq!(titles(&artist["songs"]), songs);
+    let path = "/artists/nobody";
+    server
+        .fails("GET", path, &root.access, Value::Null, "not_found")
+        .await;
+}
+
+#[tokio::test]
+async fn playlists_keep_their_order_without_repeats() {
+    let (server, root) = Server::new().await;
+    let (album, songs) = server.album(&root).await;
+    let input = json!({"name": " Road  trip "});
+    let (_, list) = server.call("POST", "/playlists", &root.access, input).await;
+    assert_eq!(list["name"], "Road trip");
+    assert_eq!(list["access"], "owner");
+    let path = format!("/playlists/{}", list["id"].as_str().unwrap());
+
+    let add = async |ids: Value| {
+        let input = json!({"recording_ids": ids});
+        let path = format!("{path}/songs");
+        let (status, reply) = server.call("POST", &path, &root.access, input).await;
+        assert_eq!(status, 200, "{reply}");
+        reply["added"].clone()
+    };
+    assert_eq!(add(json!([songs[2], songs[0], songs[2], "gone"])).await, 2);
+    assert_eq!(add(json!([songs[0], songs[1]])).await, 1);
+    let order = async || {
+        let details = server.get(&root, &path).await;
+        let songs = details["songs"].as_array().unwrap().iter();
+        songs
+            .map(|song| song["recording_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let [a, b, c] = [songs[0].clone(), songs[1].clone(), songs[2].clone()];
+    assert_eq!(order().await, [c.clone(), a.clone(), b.clone()]);
+
+    let put = async |song: &str, after: Value| {
+        let path = format!("{path}/songs/{song}/position");
+        let input = json!({"after": after});
+        server.call("PUT", &path, &root.access, input).await.0
+    };
+    assert_eq!(put(&b, Value::Null).await, 204);
+    assert_eq!(order().await, [b.clone(), c.clone(), a.clone()]);
+    assert_eq!(put(&b, json!(c)).await, 204);
+    assert_eq!(put(&b, json!(b)).await, 204);
+    assert_eq!(order().await, [c.clone(), b.clone(), a.clone()]);
+    assert_eq!(put(&b, json!("gone")).await, 404);
+    assert_eq!(order().await, [c.clone(), b.clone(), a.clone()]);
+
+    let song = format!("{path}/songs/{b}");
+    let (status, _) = server
+        .call("DELETE", &song, &root.access, Value::Null)
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(add(json!([b])).await, 1);
+    assert_eq!(order().await, [c, a, b]);
+
+    let change = json!({"accent": "#FF8800", "description": "Loud"});
+    let (_, list) = server.call("PATCH", &path, &root.access, change).await;
+    assert_eq!(list["accent"], "#ff8800");
+    assert_eq!(list["name"], "Road trip");
+    assert_eq!(list["track_count"], 3);
+    let change = json!({"accent": "red"});
+    server
+        .fails("PATCH", &path, &root.access, change, "invalid_request")
+        .await;
+
+    assert_eq!(server.delete(&root, &album).await, 204);
+    assert!(order().await.is_empty());
+}
+
+#[tokio::test]
+async fn playlists_are_private_until_shared() {
+    let (server, root) = Server::new().await;
+    let (_, songs) = server.album(&root).await;
+    let ana = server.join(&root, "ana", "listener").await;
+    let ben = server.join(&root, "ben", "listener").await;
+    let input = json!({"name": "Ana's"});
+    let (_, list) = server.call("POST", "/playlists", &ana.access, input).await;
+    let path = format!("/playlists/{}", list["id"].as_str().unwrap());
+    let add = format!("{path}/songs");
+    let share = format!("{path}/shares/{}", ben.id);
+    let one = || json!({"recording_ids": [songs[0]]});
+
+    // Not even an administrator learns that it exists.
+    for outsider in [&root, &ben] {
+        let access = &outsider.access;
+        assert_eq!(server.get(outsider, "/playlists").await, json!([]));
+        server
+            .fails("GET", &path, access, Value::Null, "not_found")
+            .await;
+        server
+            .fails("DELETE", &path, access, Value::Null, "not_found")
+            .await;
+        server.fails("POST", &add, access, one(), "not_found").await;
+        let edit = json!({"can_edit": true});
+        server.fails("PUT", &share, access, edit, "not_found").await;
+    }
+
+    let people = server.get(&ana, "/people").await;
+    let names: Vec<_> = people.as_array().unwrap().iter().collect();
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[0], &json!({"id": ben.id, "username": "ben"}));
+
+    // Viewing
+    let view = json!({"can_edit": false});
+    let (status, shared) = server.call("PUT", &share, &ana.access, view).await;
+    assert_eq!(status, 200);
+    assert_eq!(shared["shares"][0]["user"]["username"], "ben");
+    assert_eq!(shared["shares"][0]["can_edit"], false);
+    let seen = server.get(&ben, &path).await;
+    assert_eq!(seen["playlist"]["access"], "view");
+    assert_eq!(seen["playlist"]["owner"]["username"], "ana");
+    server
+        .fails("POST", &add, &ben.access, one(), "forbidden")
+        .await;
+
+    // Editing songs, but not the playlist itself
+    let edit = json!({"can_edit": true});
+    server.call("PUT", &share, &ana.access, edit.clone()).await;
+    assert_eq!(server.call("POST", &add, &ben.access, one()).await.0, 200);
+    assert_eq!(server.get(&ana, &path).await["playlist"]["track_count"], 1);
+    let rename = json!({"name": "Ben's"});
+    server
+        .fails("PATCH", &path, &ben.access, rename, "forbidden")
+        .await;
+    server
+        .fails("DELETE", &path, &ben.access, Value::Null, "forbidden")
+        .await;
+    let root_share = format!("{path}/shares/{}", root.id);
+    server
+        .fails("PUT", &root_share, &ben.access, edit.clone(), "forbidden")
+        .await;
+    server
+        .fails("DELETE", &root_share, &ben.access, Value::Null, "forbidden")
+        .await;
+    let own = format!("{path}/shares/{}", ana.id);
+    server
+        .fails("PUT", &own, &ana.access, edit, "not_found")
+        .await;
+
+    // Leaving
+    let (status, _) = server
+        .call("DELETE", &share, &ben.access, Value::Null)
+        .await;
+    assert_eq!(status, 204);
+    server
+        .fails("GET", &path, &ben.access, Value::Null, "not_found")
+        .await;
+    assert_eq!(
+        server.get(&ana, &path).await["songs"][0]["title"],
+        "Déjà Vu"
+    );
+}
