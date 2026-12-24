@@ -212,6 +212,12 @@ impl CurrentUser {
             Err(ApiError::Forbidden)
         }
     }
+
+    /// People can edit what they added themselves, while they may upload.
+    pub fn may_edit(&self, owner: &str) -> bool {
+        let own = owner == self.account.id && self.require(Permission::Upload).is_ok();
+        own || self.require(Permission::EditAny).is_ok()
+    }
 }
 
 impl FromRequestParts<AppState> for CurrentUser {

@@ -16,11 +16,12 @@ use uuid::Uuid;
 use super::{
     AppState,
     extract::{Body, Query, RawImage},
+    songs,
 };
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::{hex, search},
+    library::{hex, history, search},
 };
 
 #[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
@@ -118,6 +119,8 @@ pub struct ReleaseDetails {
     release: Release,
     /// In playing order
     tracks: Vec<Track>,
+    /// Songs on it that sound like others and are waiting for a decision
+    possible_duplicates: i64,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -194,15 +197,19 @@ pub async fn create_image(
     RawImage(bytes): RawImage,
 ) -> Result<Json<NewImage>, ApiError> {
     user.require(Permission::Upload)?;
-    let format = image_format(&bytes)
+    Ok(Json(save_image(&state, &bytes).await?))
+}
+
+pub async fn save_image(state: &AppState, bytes: &Bytes) -> Result<NewImage, ApiError> {
+    let format = image_format(bytes)
         .ok_or_else(|| ApiError::invalid("The cover must be a JPEG, PNG or WebP image."))?;
-    let id = hex(&Sha256::digest(&bytes));
+    let id = hex(&Sha256::digest(bytes));
     let _files = state.library.files.lock().await;
     let path = state.library.image_path(&id, format);
     if !fs::try_exists(&path).await.unwrap_or(false) {
         let failed = |error| ApiError::internal("cannot store image", error);
         let temporary = state.library.upload_path(&format!("image-{id}"));
-        fs::write(&temporary, &bytes).await.map_err(failed)?;
+        fs::write(&temporary, bytes).await.map_err(failed)?;
         store(&temporary, &path).await?;
     }
     sqlx::query(
@@ -214,7 +221,7 @@ pub async fn create_image(
     .bind(now())
     .execute(&state.db)
     .await?;
-    Ok(Json(NewImage { id }))
+    Ok(NewImage { id })
 }
 
 #[derive(Serialize, ToSchema)]
@@ -231,14 +238,45 @@ fn image_format(bytes: &Bytes) -> Option<&'static str> {
     }
 }
 
+/// What a new and an edited album have in common.
+#[derive(Deserialize, ToSchema)]
+pub struct ReleaseInfo {
+    title: String,
+    pub kind: ReleaseKind,
+    pub year: Option<i64>,
+    /// Names in order; matching artists are reused
+    pub artists: Vec<String>,
+    pub cover_id: Option<String>,
+}
+
+impl ReleaseInfo {
+    /// Checks everything but the database, and returns the tidied title.
+    pub fn check(&self, places: impl Iterator<Item = (i64, i64)>) -> Result<String, ApiError> {
+        if self.year.is_some_and(|year| !(1000..=9999).contains(&year)) {
+            return Err(ApiError::invalid("Enter the year with four digits."));
+        }
+        let mut seen = HashSet::new();
+        for (disc, number) in places {
+            if !(1..=999).contains(&disc) || !(1..=9999).contains(&number) {
+                return Err(ApiError::invalid("Disc and track numbers start at 1."));
+            }
+            if !seen.insert((disc, number)) {
+                return Err(ApiError::invalid(format!(
+                    "Track {number} on disc {disc} is used twice."
+                )));
+            }
+        }
+        if seen.is_empty() || seen.len() > 1000 {
+            return Err(ApiError::invalid("An album has 1 to 1000 songs."));
+        }
+        text(&self.title, "a title")
+    }
+}
+
 #[derive(Deserialize, ToSchema)]
 pub struct NewRelease {
-    title: String,
-    kind: ReleaseKind,
-    year: Option<i64>,
-    /// Names in order; matching artists are reused
-    artists: Vec<String>,
-    cover_id: Option<String>,
+    #[serde(flatten)]
+    info: ReleaseInfo,
     tracks: Vec<NewTrack>,
 }
 
@@ -250,9 +288,13 @@ pub struct NewTrack {
     number: i64,
     title: String,
     artists: Vec<String>,
+    lyrics: Option<String>,
+    /// See `setFingerprint`
+    fingerprint: Option<String>,
 }
 
 pub fn text(value: &str, what: &str) -> Result<String, ApiError> {
+    let value = value.replace(char::is_control, " ");
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
     match value.chars().count() {
         0 => Err(ApiError::invalid(format!("Enter {what}."))),
@@ -264,7 +306,10 @@ pub fn text(value: &str, what: &str) -> Result<String, ApiError> {
 }
 
 /// Finds or creates artists, dropping repeated names.
-async fn artist_ids(db: &mut SqliteConnection, names: &[String]) -> Result<Vec<String>, ApiError> {
+pub async fn artist_ids(
+    db: &mut SqliteConnection,
+    names: &[String],
+) -> Result<Vec<String>, ApiError> {
     if names.is_empty() || names.len() > 50 {
         return Err(ApiError::invalid("Enter 1 to 50 artists."));
     }
@@ -272,6 +317,17 @@ async fn artist_ids(db: &mut SqliteConnection, names: &[String]) -> Result<Vec<S
     for name in names {
         let name = text(name, "an artist name")?;
         let key = name.to_lowercase();
+        let alias: Option<String> =
+            sqlx::query_scalar("SELECT artist_id FROM artist_aliases WHERE key = ?")
+                .bind(&key)
+                .fetch_optional(&mut *db)
+                .await?;
+        if let Some(id) = alias {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            continue;
+        }
         sqlx::query("INSERT INTO artists (id, name, key) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
             .bind(Uuid::new_v4().to_string())
             .bind(&name)
@@ -305,58 +361,28 @@ pub async fn create_release(
     Body(input): Body<NewRelease>,
 ) -> Result<Json<ReleaseDetails>, ApiError> {
     user.require(Permission::Upload)?;
-    let title = text(&input.title, "a title")?;
-    if input
-        .year
-        .is_some_and(|year| !(1000..=9999).contains(&year))
-    {
-        return Err(ApiError::invalid("Enter the year with four digits."));
-    }
-    if input.tracks.is_empty() || input.tracks.len() > 1000 {
-        return Err(ApiError::invalid("Add 1 to 1000 songs."));
-    }
-    let mut places = HashSet::new();
+    let info = &input.info;
+    let title = info.check(input.tracks.iter().map(|track| (track.disc, track.number)))?;
     let mut uploads = HashSet::new();
-    for track in &input.tracks {
-        if !(1..=999).contains(&track.disc) || !(1..=9999).contains(&track.number) {
-            return Err(ApiError::invalid("Disc and track numbers start at 1."));
-        }
-        if !places.insert((track.disc, track.number)) {
-            return Err(ApiError::invalid(format!(
-                "Track {} on disc {} is used twice.",
-                track.number, track.disc
-            )));
-        }
-        if !uploads.insert(&track.upload_id) {
-            return Err(ApiError::invalid("Each upload can only be used once."));
-        }
+    if !input.tracks.iter().all(|t| uploads.insert(&t.upload_id)) {
+        return Err(ApiError::invalid("Each upload can only be used once."));
     }
 
     let release_id = Uuid::new_v4().to_string();
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(cover) = &input.cover_id {
-        let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM images WHERE id = ?")
-            .bind(cover)
-            .fetch_optional(&mut *db)
-            .await?;
-        known.ok_or_else(|| ApiError::invalid("Upload the cover again."))?;
-    }
+    check_cover(&mut db, info.cover_id.as_deref()).await?;
     sqlx::query(
         "INSERT INTO releases (id, title, kind, year, cover_id, added_by) VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&release_id)
     .bind(&title)
-    .bind(input.kind)
-    .bind(input.year)
-    .bind(&input.cover_id)
+    .bind(info.kind)
+    .bind(info.year)
+    .bind(&info.cover_id)
     .bind(&user.account.id)
     .execute(&mut *db)
     .await?;
-    for (position, artist) in artist_ids(&mut db, &input.artists)
-        .await?
-        .iter()
-        .enumerate()
-    {
+    for (position, artist) in artist_ids(&mut db, &info.artists).await?.iter().enumerate() {
         sqlx::query("INSERT INTO release_credits VALUES (?, ?, ?)")
             .bind(&release_id)
             .bind(position as i64)
@@ -371,6 +397,28 @@ pub async fn create_release(
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
     Ok(Json(details))
+}
+
+pub async fn check_cover(db: &mut SqliteConnection, id: Option<&str>) -> Result<(), ApiError> {
+    let Some(id) = id else { return Ok(()) };
+    let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM images WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    known
+        .map(|_| ())
+        .ok_or_else(|| ApiError::invalid("Upload the cover again."))
+}
+
+/// Deletes songs that left their last album.
+pub async fn delete_unused_songs(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM recordings
+         WHERE NOT EXISTS (SELECT 1 FROM release_tracks WHERE recording_id = recordings.id)",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 async fn add_track(
@@ -398,6 +446,7 @@ async fn add_track(
             .bind(&audio)
             .fetch_optional(&mut *db)
             .await?;
+    let is_new = known.is_none();
     let (recording_id, different_title) = match known {
         Some((id, existing)) => (id, (existing != title).then_some(&title)),
         None => {
@@ -431,13 +480,19 @@ async fn add_track(
     .bind(track.disc)
     .bind(track.number)
     .bind(different_title)
-    .bind(recording_id)
+    .bind(&recording_id)
     .execute(&mut *db)
     .await?;
+    if let Some(fingerprint) = &track.fingerprint {
+        songs::save_fingerprint(db, &audio, fingerprint).await?;
+    }
+    if let Some(lyrics) = track.lyrics.as_ref().filter(|_| is_new) {
+        songs::save_lyrics(db, &recording_id, lyrics).await?;
+    }
     Ok(())
 }
 
-async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDetails, ApiError> {
+pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDetails, ApiError> {
     let release = sqlx::query_as(sqlx::AssertSqlSafe(format!("{RELEASE} WHERE id = ?")))
         .bind(id)
         .fetch_optional(&mut *db)
@@ -459,9 +514,21 @@ async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDeta
          WHERE release_id = ? ORDER BY disc, number",
     )
     .bind(id)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
-    Ok(ReleaseDetails { release, tracks })
+    let possible_duplicates = sqlx::query_scalar(
+        "SELECT count(DISTINCT recording_id) FROM release_tracks
+         JOIN duplicate_pairs ON recording_id IN (a, b)
+         WHERE release_id = ? AND NOT dismissed",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(ReleaseDetails {
+        release,
+        tracks,
+        possible_duplicates,
+    })
 }
 
 /// List albums, newest first
@@ -510,8 +577,8 @@ pub async fn get_release(
 
 /// Delete an album
 ///
-/// Songs that are also on another album stay. The rest are deleted for good,
-/// also from playlists.
+/// Songs that are also on another album stay. The rest are deleted too, also
+/// from playlists. This can be undone for 30 days.
 #[utoipa::path(
     delete, path = "/releases/{id}", operation_id = "deleteRelease", tag = "library",
     security(("bearer" = [])),
@@ -527,11 +594,12 @@ pub async fn delete_release(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let owner: Option<String> = sqlx::query_scalar("SELECT added_by FROM releases WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&mut *db)
-        .await?;
-    let owner = owner.ok_or(ApiError::NotFound)?;
+    let release: Option<(String, String)> =
+        sqlx::query_as("SELECT title, added_by FROM releases WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *db)
+            .await?;
+    let (title, owner) = release.ok_or(ApiError::NotFound)?;
     if owner != user.account.id || user.require(Permission::Upload).is_err() {
         user.require(Permission::DeleteAny)?;
     }
@@ -540,16 +608,13 @@ pub async fn delete_release(
             .bind(&id)
             .fetch_all(&mut *db)
             .await?;
+    history::begin(&mut db, &user.account.id, "delete_album", &title).await?;
     sqlx::query("DELETE FROM releases WHERE id = ?")
         .bind(&id)
         .execute(&mut *db)
         .await?;
-    sqlx::query(
-        "DELETE FROM recordings
-         WHERE NOT EXISTS (SELECT 1 FROM release_tracks WHERE recording_id = recordings.id)",
-    )
-    .execute(&mut *db)
-    .await?;
+    delete_unused_songs(&mut db).await?;
+    history::finish(&mut db).await?;
     search::index_songs(&mut db, &songs).await?;
     db.commit().await?;
     state.clean_up().await;

@@ -5,5 +5,6 @@ pub mod db;
 pub mod error;
 pub mod healthcheck;
 pub mod library;
+pub mod lookup;
 pub mod server;
 mod web;

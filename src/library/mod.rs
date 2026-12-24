@@ -1,6 +1,8 @@
 //! Files on disk, and keeping them in step with the database.
 
 pub mod audio;
+pub mod fingerprint;
+pub mod history;
 pub mod search;
 pub mod token;
 
@@ -108,10 +110,17 @@ impl Library {
                 .await?;
         stale.extend(uploads.iter().map(|id| self.upload_path(id)));
 
+        // This empties the trash: nothing refers to what only these changes kept.
+        sqlx::query("DELETE FROM changes WHERE created_at < ?")
+            .bind(now() - history::LIFETIME)
+            .execute(db)
+            .await?;
+
         let audio: Vec<(String, String)> = sqlx::query_as(
             "DELETE FROM audio_files
              WHERE NOT EXISTS (SELECT 1 FROM recordings WHERE audio_file_id = audio_files.id)
                AND NOT EXISTS (SELECT 1 FROM uploads WHERE audio_file_id = audio_files.id)
+               AND id NOT IN (SELECT id FROM change_refs WHERE kind = 'audio')
              RETURNING sha256, format",
         )
         .fetch_all(db)
@@ -127,6 +136,7 @@ impl Library {
             "DELETE FROM images
              WHERE created_at < ?
                AND NOT EXISTS (SELECT 1 FROM releases WHERE cover_id = images.id)
+               AND id NOT IN (SELECT id FROM change_refs WHERE kind = 'image')
              RETURNING id, format",
         )
         .bind(now() - DAY)
@@ -141,7 +151,8 @@ impl Library {
         sqlx::query(
             "DELETE FROM artists
              WHERE id NOT IN (SELECT artist_id FROM recording_credits)
-               AND id NOT IN (SELECT artist_id FROM release_credits)",
+               AND id NOT IN (SELECT artist_id FROM release_credits)
+               AND id NOT IN (SELECT id FROM change_refs WHERE kind = 'artist')",
         )
         .execute(db)
         .await?;

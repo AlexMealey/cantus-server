@@ -57,13 +57,23 @@ async fn refresh(db: &mut SqliteConnection) -> sqlx::Result<()> {
 pub async fn prune(db: &mut SqliteConnection) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM search WHERE
-            (kind = 'artist' AND id NOT IN (SELECT id FROM artists))
+            (kind = 'artist' AND id NOT IN (SELECT artist_id FROM recording_credits)
+                AND id NOT IN (SELECT artist_id FROM release_credits))
             OR (kind = 'album' AND id NOT IN (SELECT id FROM releases))
             OR (kind = 'song' AND id NOT IN (SELECT id FROM recordings))",
     )
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Indexes everything again, after changes that reach far.
+pub async fn rebuild(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM search").execute(&mut *db).await?;
+    sqlx::query("INSERT INTO search SELECT * FROM search_source")
+        .execute(&mut *db)
+        .await?;
+    prune(db).await
 }
 
 /// Turns what someone typed into an FTS5 query: every word must start a word somewhere.

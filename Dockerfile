@@ -13,6 +13,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && mkdir /out/data
 
 FROM debian:trixie-slim
+# The certificates are for looking up music online.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin cantus
 COPY --from=build /out/cantus-server /usr/local/bin/cantus-server
 # A new named volume mounted here inherits this ownership.

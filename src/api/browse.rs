@@ -68,6 +68,10 @@ const ARTIST: &str = "SELECT artists.id, artists.name,
     (SELECT count(*) FROM recording_credits WHERE artist_id = artists.id) AS song_count
     FROM artists";
 
+/// Others are only kept so that a change can be undone.
+const CREDITED: &str = "(artists.id IN (SELECT artist_id FROM release_credits)
+    OR artists.id IN (SELECT artist_id FROM recording_credits))";
+
 #[derive(Serialize, ToSchema)]
 pub struct ArtistPage {
     items: Vec<Artist>,
@@ -158,15 +162,17 @@ pub async fn list_artists(
 ) -> Result<Json<ArtistPage>, ApiError> {
     let (limit, offset) = paging.values();
     let items = sqlx::query_as(AssertSqlSafe(format!(
-        "{ARTIST} ORDER BY key LIMIT ? OFFSET ?"
+        "{ARTIST} WHERE {CREDITED} ORDER BY key LIMIT ? OFFSET ?"
     )))
     .bind(limit)
     .bind(offset)
     .fetch_all(&state.db)
     .await?;
-    let total = sqlx::query_scalar("SELECT count(*) FROM artists")
-        .fetch_one(&state.db)
-        .await?;
+    let total = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM artists WHERE {CREDITED}"
+    )))
+    .fetch_one(&state.db)
+    .await?;
     Ok(Json(ArtistPage { items, total }))
 }
 
@@ -186,11 +192,13 @@ pub async fn get_artist(
     Path(id): Path<String>,
 ) -> Result<Json<ArtistDetails>, ApiError> {
     let mut db = state.db.acquire().await?;
-    let artist = sqlx::query_as(AssertSqlSafe(format!("{ARTIST} WHERE artists.id = ?")))
-        .bind(&id)
-        .fetch_optional(&mut *db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let artist = sqlx::query_as(AssertSqlSafe(format!(
+        "{ARTIST} WHERE artists.id = ? AND {CREDITED}"
+    )))
+    .bind(&id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     let releases = sqlx::query_as(AssertSqlSafe(format!(
         "{RELEASE} WHERE id IN (SELECT release_id FROM release_credits WHERE artist_id = ?)
          ORDER BY year DESC, created_at DESC, id"

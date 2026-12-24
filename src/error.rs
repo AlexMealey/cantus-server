@@ -54,6 +54,10 @@ pub enum ApiError {
     UploadBusy,
     #[error("The server's disk is nearly full.")]
     DiskFull,
+    #[error("An administrator has not turned on online lookups.")]
+    LookupDisabled,
+    #[error("{0}")]
+    LookupFailed(String),
     #[error("The database is unavailable.")]
     DatabaseUnavailable,
     #[error("An internal error occurred.")]
@@ -77,6 +81,8 @@ impl ApiError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::InvalidCredentials => (StatusCode::FORBIDDEN, "invalid_credentials"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::LookupDisabled => (StatusCode::CONFLICT, "lookup_disabled"),
+            Self::LookupFailed(_) => (StatusCode::BAD_GATEWAY, "lookup_failed"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Self::LinkInvalid => (StatusCode::NOT_FOUND, "link_invalid"),
             Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),

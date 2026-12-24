@@ -29,6 +29,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
 | `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
+| `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
 Errors have one shape: `{"error": {"code": "not_found", "message": "..."}}`.
@@ -53,6 +54,24 @@ even with different tags, is stored once and linked to both albums.
 Uploads use the [tus](https://tus.io) protocol, so they continue after an
 interruption. Unfinished ones are deleted after 7 days. Deleting an album also
 deletes its songs, unless another album uses them.
+
+Every edit, merge and deletion can be undone for 30 days. The files it needs
+stay on disk until then, or until someone chooses "Free space" in the history.
+Triggers in the database record how to reverse each change; a table that
+changes should be undoable for needs its own (see `0005_metadata.sql`).
+
+Devices compute a fingerprint of what each song sounds like. The server
+compares it with songs of about the same length and lists likely copies for
+someone with the `merge` permission to decide about.
+
+## Online lookups
+
+The server can ask MusicBrainz for album details, the Cover Art Archive for
+covers and LRCLIB for lyrics. These services want to know whom to contact about
+an app's requests, so lookups stay off until an administrator enters an email or
+web address in the settings. The services receive that address, the server's IP
+address, and the titles and artists that people look up. Replies are cached for
+a day, and MusicBrainz gets at most one request per second.
 
 Back up the whole data directory. The files in `music/` have no readable names
 without the database.

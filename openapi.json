@@ -100,6 +100,155 @@
             "bearer": []
           }
         ]
+      },
+      "patch": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Rename an artist everywhere",
+        "description": "Later uploads with the old name still find the artist.",
+        "operationId": "editArtist",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditArtist"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Renamed; can be undone"
+          },
+          "4XX": {
+            "description": "Name in use, no such artist, or needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/artists/{id}/merge": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Combine other artists into this one",
+        "description": "Later uploads with their names count as this artist too.",
+        "operationId": "mergeArtists",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The artist to keep",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Merge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Combined; can be undone"
+          },
+          "4XX": {
+            "description": "No such artist, or needs `merge`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/audio/{id}/fingerprint": {
+      "put": {
+        "tags": [
+          "duplicates"
+        ],
+        "summary": "Say what a song sounds like",
+        "operationId": "setFingerprint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Audio file ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewFingerprint"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Compared with all other songs"
+          },
+          "4XX": {
+            "description": "Invalid, not allowed or no such file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/auth/login": {
@@ -201,6 +350,191 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/changes": {
+      "get": {
+        "tags": [
+          "history"
+        ],
+        "summary": "List what can still be undone",
+        "description": "Yours, or everyone's with `edit_any`.",
+        "operationId": "listChanges",
+        "responses": {
+          "200": {
+            "description": "Newest first, at most 200",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Change"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/changes/{id}": {
+      "delete": {
+        "tags": [
+          "history"
+        ],
+        "summary": "Forget a change for good, freeing the space it uses",
+        "operationId": "forgetChange",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "It can no longer be undone"
+          },
+          "404": {
+            "description": "No such change, or not yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/changes/{id}/undo": {
+      "post": {
+        "tags": [
+          "history"
+        ],
+        "summary": "Undo a change",
+        "operationId": "undoChange",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Everything is as it was before"
+          },
+          "4XX": {
+            "description": "Not yours, or something else changed since",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/duplicates": {
+      "get": {
+        "tags": [
+          "duplicates"
+        ],
+        "summary": "List songs that sound the same",
+        "operationId": "listDuplicates",
+        "responses": {
+          "200": {
+            "description": "Pairs to decide about",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Duplicates"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Needs `merge`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/duplicates/dismiss": {
+      "post": {
+        "tags": [
+          "duplicates"
+        ],
+        "summary": "Say that two songs only sound alike",
+        "operationId": "dismissDuplicate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SongPair"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "They are not listed again"
+          },
+          "4XX": {
+            "description": "Not listed, or needs `merge`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/health": {
@@ -488,6 +822,261 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/lookup": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Ask whether online lookups are on",
+        "operationId": "getLookupStatus",
+        "responses": {
+          "200": {
+            "description": "Status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupStatus"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/lyrics": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find lyrics on LRCLIB",
+        "operationId": "lookupLyrics",
+        "parameters": [
+          {
+            "name": "title",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artist",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "duration_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Best matches first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FoundLyrics"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/releases": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find an album on MusicBrainz",
+        "operationId": "lookupReleases",
+        "parameters": [
+          {
+            "name": "title",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artist",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tracks",
+            "in": "query",
+            "description": "Number of songs; matching albums come first",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Best matches first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FoundRelease"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/releases/{id}": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Get an album's details from MusicBrainz",
+        "operationId": "lookupRelease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "MusicBrainz ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FoundReleaseDetails"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy, unknown or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/releases/{id}/cover": {
+      "post": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Store an album's cover from the Cover Art Archive",
+        "operationId": "lookupCover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "MusicBrainz ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stored like an uploaded cover",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewImage"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy, no cover or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/me": {
@@ -1269,6 +1858,150 @@
         ]
       }
     },
+    "/api/v1/recordings/{id}/lyrics": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get a song's lyrics",
+        "operationId": "getLyrics",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The lyrics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Lyrics"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such song",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Change a song's lyrics",
+        "operationId": "setLyrics",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewLyrics"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
+          },
+          "4XX": {
+            "description": "Too long, not yours, or no such song",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/recordings/{id}/merge": {
+      "post": {
+        "tags": [
+          "duplicates"
+        ],
+        "summary": "Replace one song with another",
+        "description": "Albums keep their own titles. The replaced file is deleted after 30 days.",
+        "operationId": "mergeSongs",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The song to keep",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeSong"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Merged"
+          },
+          "4XX": {
+            "description": "No such song, or needs `merge`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/releases": {
       "get": {
         "tags": [
@@ -1405,12 +2138,67 @@
           }
         ]
       },
+      "put": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Change an album and its songs",
+        "description": "Titles belong to this album if a song is also on others; artists always\nbelong to the song itself.",
+        "operationId": "editRelease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditRelease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed; can be undone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseDetails"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Invalid, not yours, or no such album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
       "delete": {
         "tags": [
           "library"
         ],
         "summary": "Delete an album",
-        "description": "Songs that are also on another album stay. The rest are deleted for good,\nalso from playlists.",
+        "description": "Songs that are also on another album stay. The rest are deleted too, also\nfrom playlists. This can be undone for 30 days.",
         "operationId": "deleteRelease",
         "parameters": [
           {
@@ -1428,6 +2216,64 @@
           },
           "4XX": {
             "description": "Not yours, or no such album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/releases/{id}/merge": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Move all songs of other albums to this one",
+        "description": "Songs that are on both stay once. If track numbers clash, the other album\nbecomes further discs.",
+        "operationId": "mergeReleases",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The album to keep",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Merge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Combined; can be undone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseDetails"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "No such album, or needs `merge`",
             "content": {
               "application/json": {
                 "schema": {
@@ -1501,6 +2347,86 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/settings/lookup": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Get the settings for online lookups",
+        "operationId": "getLookupSettings",
+        "responses": {
+          "200": {
+            "description": "Settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupSettings"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Turn online lookups on or off",
+        "operationId": "setLookupSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LookupSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupSettings"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Invalid, or not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/setup": {
@@ -2162,6 +3088,55 @@
           }
         }
       },
+      "Change": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "summary",
+          "username",
+          "created_at",
+          "expires_at",
+          "blockers",
+          "kept_bytes"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Newer changes to the same music that have to be undone first"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "It cannot be undone after this"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kept_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Space that is freed when this is forgotten"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`edit_album`, `delete_album`, `merge_albums`, `edit_artist`,\n`merge_artists`, `merge_songs` or `edit_lyrics`"
+          },
+          "summary": {
+            "type": "string",
+            "description": "What it was about, such as an album's title"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
       "ChangePassword": {
         "type": "object",
         "required": [
@@ -2231,6 +3206,115 @@
           }
         }
       },
+      "DuplicatePair": {
+        "type": "object",
+        "required": [
+          "similarity",
+          "first",
+          "second"
+        ],
+        "properties": {
+          "first": {
+            "$ref": "#/components/schemas/Song"
+          },
+          "second": {
+            "$ref": "#/components/schemas/Song"
+          },
+          "similarity": {
+            "type": "number",
+            "format": "double",
+            "description": "From 0 to 1"
+          }
+        }
+      },
+      "Duplicates": {
+        "type": "object",
+        "required": [
+          "pairs",
+          "unchecked"
+        ],
+        "properties": {
+          "pairs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DuplicatePair"
+            },
+            "description": "Most alike first, at most 100"
+          },
+          "unchecked": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Unchecked"
+            },
+            "description": "Songs nobody's device has listened to yet, at most 500"
+          }
+        }
+      },
+      "EditArtist": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "EditRelease": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReleaseInfo"
+          },
+          {
+            "type": "object",
+            "required": [
+              "tracks"
+            ],
+            "properties": {
+              "tracks": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/EditTrack"
+                },
+                "description": "Every song that stays. Others leave the album, and are deleted if they\nare on no other one."
+              }
+            }
+          }
+        ]
+      },
+      "EditTrack": {
+        "type": "object",
+        "required": [
+          "id",
+          "disc",
+          "number",
+          "title",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disc": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "ErrorBody": {
         "type": "object",
         "description": "Body of every error response.",
@@ -2284,6 +3368,174 @@
               "type": "string"
             },
             "description": "Titles of the albums it is on"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "FoundLyrics": {
+        "type": "object",
+        "required": [
+          "title",
+          "artist",
+          "duration_ms",
+          "synced",
+          "same_length",
+          "text"
+        ],
+        "properties": {
+          "album": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "artist": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "same_length": {
+            "type": "boolean",
+            "description": "Whether the song is as long as yours, give or take 3 seconds"
+          },
+          "synced": {
+            "type": "boolean",
+            "description": "Whether each line has a time"
+          },
+          "text": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "FoundRelease": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "artists",
+          "kind",
+          "track_count"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "country": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of this edition; may be only a year"
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Such as `CD`"
+          },
+          "id": {
+            "type": "string",
+            "description": "MusicBrainz ID"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "FoundReleaseDetails": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "artists",
+          "kind",
+          "tracks"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundTrack"
+            }
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the album first came out, not this edition"
+          }
+        }
+      },
+      "FoundTrack": {
+        "type": "object",
+        "required": [
+          "disc",
+          "number",
+          "title",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disc": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64"
           },
           "title": {
             "type": "string"
@@ -2410,6 +3662,45 @@
           }
         }
       },
+      "LookupSettings": {
+        "type": "object",
+        "properties": {
+          "contact": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Email or web address that MusicBrainz, the Cover Art Archive and LRCLIB\nreceive with every request. Lookups are off without one."
+          }
+        }
+      },
+      "LookupStatus": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Lyrics": {
+        "type": "object",
+        "required": [
+          "text",
+          "can_edit"
+        ],
+        "properties": {
+          "can_edit": {
+            "type": "boolean"
+          },
+          "text": {
+            "type": "string",
+            "description": "Plain, or LRC with a time on each line. Empty if there are none."
+          }
+        }
+      },
       "MediaToken": {
         "type": "object",
         "required": [
@@ -2427,6 +3718,33 @@
           }
         }
       },
+      "Merge": {
+        "type": "object",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IDs of the ones that disappear"
+          }
+        }
+      },
+      "MergeSong": {
+        "type": "object",
+        "required": [
+          "from"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The song to replace, on every album and playlist"
+          }
+        }
+      },
       "MoveSong": {
         "type": "object",
         "properties": {
@@ -2436,6 +3754,18 @@
               "null"
             ],
             "description": "The song it should follow; `null` moves it to the start"
+          }
+        }
+      },
+      "NewFingerprint": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Base64 of little-endian 32-bit numbers, or empty if the song is unreadable"
           }
         }
       },
@@ -2472,6 +3802,18 @@
           }
         }
       },
+      "NewLyrics": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Empty removes them"
+          }
+        }
+      },
       "NewPlaylist": {
         "type": "object",
         "required": [
@@ -2484,47 +3826,25 @@
         }
       },
       "NewRelease": {
-        "type": "object",
-        "required": [
-          "title",
-          "kind",
-          "artists",
-          "tracks"
-        ],
-        "properties": {
-          "artists": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Names in order; matching artists are reused"
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReleaseInfo"
           },
-          "cover_id": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "kind": {
-            "$ref": "#/components/schemas/ReleaseKind"
-          },
-          "title": {
-            "type": "string"
-          },
-          "tracks": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/NewTrack"
-            }
-          },
-          "year": {
-            "type": [
-              "integer",
-              "null"
+          {
+            "type": "object",
+            "required": [
+              "tracks"
             ],
-            "format": "int64"
+            "properties": {
+              "tracks": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/NewTrack"
+                }
+              }
+            }
           }
-        }
+        ]
       },
       "NewShare": {
         "type": "object",
@@ -2556,6 +3876,19 @@
           "disc": {
             "type": "integer",
             "format": "int64"
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "See `setFingerprint`"
+          },
+          "lyrics": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "number": {
             "type": "integer",
@@ -2761,9 +4094,15 @@
         "type": "object",
         "required": [
           "release",
-          "tracks"
+          "tracks",
+          "possible_duplicates"
         ],
         "properties": {
+          "possible_duplicates": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Songs on it that sound like others and are waiting for a decision"
+          },
           "release": {
             "$ref": "#/components/schemas/Release"
           },
@@ -2773,6 +4112,43 @@
               "$ref": "#/components/schemas/Track"
             },
             "description": "In playing order"
+          }
+        }
+      },
+      "ReleaseInfo": {
+        "type": "object",
+        "description": "What a new and an edited album have in common.",
+        "required": [
+          "title",
+          "kind",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names in order; matching artists are reused"
+          },
+          "cover_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -2986,6 +4362,21 @@
           }
         }
       },
+      "SongPair": {
+        "type": "object",
+        "required": [
+          "first",
+          "second"
+        ],
+        "properties": {
+          "first": {
+            "type": "string"
+          },
+          "second": {
+            "type": "string"
+          }
+        }
+      },
       "Track": {
         "type": "object",
         "required": [
@@ -3021,6 +4412,26 @@
           "recording_id": {
             "type": "string",
             "description": "The song itself, which can be on several albums"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "Unchecked": {
+        "type": "object",
+        "required": [
+          "audio_file_id",
+          "title",
+          "duration_ms"
+        ],
+        "properties": {
+          "audio_file_id": {
+            "type": "string"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
           },
           "title": {
             "type": "string"

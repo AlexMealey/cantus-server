@@ -2,6 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail, ensure};
 use axum::http::{HeaderValue, Uri};
+use reqwest::Url;
 
 /// Runtime settings, read from `CANTUS_*` environment variables.
 #[derive(Debug, Clone)]
@@ -21,6 +22,15 @@ pub struct Config {
     /// How long open requests may continue after a shutdown signal. Kept below
     /// Docker's default 10 second kill timeout.
     pub shutdown_grace: Duration,
+    pub services: Services,
+}
+
+/// Where to look up music. Mirrors work too.
+#[derive(Debug, Clone)]
+pub struct Services {
+    pub musicbrainz: Url,
+    pub cover_art: Url,
+    pub lrclib: Url,
 }
 
 impl Config {
@@ -42,6 +52,13 @@ impl Config {
             lookup(key)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
+        };
+
+        let service = |key: &str, default: &str| -> anyhow::Result<Url> {
+            let url = Url::parse(get(key).as_deref().unwrap_or(default))
+                .ok()
+                .filter(|url| matches!(url.scheme(), "http" | "https"));
+            url.with_context(|| format!("{key} must start with http:// or https://"))
         };
 
         Ok(Self {
@@ -75,6 +92,11 @@ impl Config {
                 Some(_) => bail!("CANTUS_BEHIND_PROXY must be true or false"),
             },
             shutdown_grace: Duration::from_secs(8),
+            services: Services {
+                musicbrainz: service("CANTUS_MUSICBRAINZ_URL", "https://musicbrainz.org/ws/2")?,
+                cover_art: service("CANTUS_COVER_ART_URL", "https://coverartarchive.org")?,
+                lrclib: service("CANTUS_LRCLIB_URL", "https://lrclib.net/api")?,
+            },
         })
     }
 }

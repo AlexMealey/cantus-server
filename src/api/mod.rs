@@ -1,9 +1,13 @@
 mod auth;
 mod browse;
+mod changes;
+mod edit;
 mod extract;
 mod library;
+mod lookup;
 mod media;
 mod playlists;
+mod songs;
 mod system;
 pub mod uploads;
 mod users;
@@ -22,6 +26,7 @@ pub struct AppState {
     pub db: SqlitePool,
     pub server: system::ServerInfo,
     pub library: Arc<Library>,
+    pub lookup: Arc<Lookup>,
     pub limiter: Arc<Limiter>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
@@ -31,7 +36,7 @@ pub struct AppState {
 
 pub use system::ServerInfo;
 
-use crate::{auth::limiter::Limiter, library::Library};
+use crate::{auth::limiter::Limiter, library::Library, lookup::Lookup};
 
 impl AppState {
     /// Problems are logged; the hourly run tries again.
@@ -94,10 +99,30 @@ pub fn router() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(library::create_image))
         .routes(routes!(library::list_releases, library::create_release))
-        .routes(routes!(library::get_release, library::delete_release))
+        .routes(routes!(
+            library::get_release,
+            library::delete_release,
+            edit::edit_release
+        ))
         .routes(routes!(browse::search))
         .routes(routes!(browse::list_artists))
-        .routes(routes!(browse::get_artist))
+        .routes(routes!(browse::get_artist, edit::edit_artist))
+        .routes(routes!(edit::merge_releases))
+        .routes(routes!(edit::merge_artists))
+        .routes(routes!(songs::get_lyrics, songs::set_lyrics))
+        .routes(routes!(songs::list_duplicates))
+        .routes(routes!(songs::dismiss_duplicate))
+        .routes(routes!(songs::set_fingerprint))
+        .routes(routes!(songs::merge_songs))
+        .routes(routes!(changes::list_changes))
+        .routes(routes!(changes::undo_change))
+        .routes(routes!(changes::forget_change))
+        .routes(routes!(lookup::lookup_status))
+        .routes(routes!(lookup::get_settings, lookup::set_settings))
+        .routes(routes!(lookup::find_releases))
+        .routes(routes!(lookup::get_found_release))
+        .routes(routes!(lookup::find_cover))
+        .routes(routes!(lookup::find_lyrics))
         .routes(routes!(
             playlists::list_playlists,
             playlists::create_playlist
