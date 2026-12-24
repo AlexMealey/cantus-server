@@ -8,8 +8,11 @@ mod lookup;
 mod media;
 mod party;
 mod playlists;
+mod related;
 mod songs;
 mod system;
+mod tagging;
+mod tags;
 pub mod uploads;
 mod users;
 
@@ -31,6 +34,7 @@ pub struct AppState {
     pub backups: Arc<Backups>,
     pub limiter: Arc<Limiter>,
     pub parties: Arc<Parties>,
+    pub tagging: Arc<tagging::Tagging>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
     /// Whether to believe the proxy's `X-Forwarded-For` header.
@@ -126,10 +130,12 @@ pub fn router() -> OpenApiRouter<AppState> {
             edit::edit_release
         ))
         .routes(routes!(browse::search))
+        .routes(routes!(related::find_related))
         .routes(routes!(browse::list_artists))
         .routes(routes!(browse::get_artist, edit::edit_artist))
         .routes(routes!(edit::merge_releases))
         .routes(routes!(edit::merge_artists))
+        .routes(routes!(songs::get_song, songs::edit_song))
         .routes(routes!(songs::get_lyrics, songs::set_lyrics))
         .routes(routes!(songs::list_duplicates))
         .routes(routes!(songs::dismiss_duplicate))
@@ -144,6 +150,15 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(lookup::get_found_release))
         .routes(routes!(lookup::find_cover))
         .routes(routes!(lookup::find_lyrics))
+        .routes(routes!(lookup::find_tags))
+        .routes(routes!(lookup::get_lastfm, lookup::set_lastfm))
+        .routes(routes!(tags::list_tags))
+        .routes(routes!(tags::get_tag))
+        .routes(routes!(
+            tagging::get_search,
+            tagging::start_search,
+            tagging::stop_search
+        ))
         .routes(routes!(
             playlists::list_playlists,
             playlists::create_playlist

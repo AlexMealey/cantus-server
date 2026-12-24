@@ -12,7 +12,10 @@ use utoipa::ToSchema;
 use super::{
     AppState,
     browse::{SONG, Song},
+    edit::set_credits,
     extract::Body,
+    library::text,
+    tags::{NewTag, TAGS, Tags, set_tags},
 };
 use crate::{
     auth::{permissions::Permission, session::CurrentUser},
@@ -50,6 +53,96 @@ async fn find_song(
             .await?;
     let (title, owner) = song.ok_or(ApiError::NotFound)?;
     Ok((title, user.may_edit(&owner)))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SongDetails {
+    #[serde(flatten)]
+    song: Song,
+    #[schema(value_type = Vec<super::tags::Tag>)]
+    tags: Tags,
+}
+
+async fn load_song(db: &mut SqliteConnection, id: &str) -> Result<SongDetails, ApiError> {
+    let sql = AssertSqlSafe(format!("{SONG} WHERE recordings.id = ?"));
+    let song = sqlx::query_as(sql).bind(id).fetch_optional(&mut *db);
+    let song = song.await?.ok_or(ApiError::NotFound)?;
+    let sql = AssertSqlSafe(format!("SELECT {TAGS} FROM recordings WHERE id = ?"));
+    let tags = sqlx::query_scalar(sql).bind(id).fetch_one(db).await?;
+    Ok(SongDetails { song, tags })
+}
+
+/// Get a song
+///
+/// With its own title. Albums can name it differently.
+#[utoipa::path(
+    get, path = "/recordings/{id}", operation_id = "getSong", tag = "library",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    responses(
+        (status = 200, body = SongDetails, description = "The song"),
+        (status = 404, body = ErrorBody, description = "No such song"),
+    )
+)]
+pub async fn get_song(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Path(id): Path<String>,
+) -> Reply<SongDetails> {
+    let mut db = state.db.acquire().await?;
+    Ok(Json(load_song(&mut db, &id).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct EditSong {
+    title: String,
+    /// Names in order; matching artists are reused
+    artists: Vec<String>,
+    /// Stay as they are if left out
+    tags: Option<Vec<NewTag>>,
+}
+
+/// Change a song
+///
+/// Albums that name it differently keep their title.
+#[utoipa::path(
+    put, path = "/recordings/{id}", operation_id = "editSong", tag = "library",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    request_body = EditSong,
+    responses(
+        (status = 200, body = SongDetails, description = "Changed; can be undone"),
+        (status = "4XX", body = ErrorBody, description = "Invalid, not yours, or no such song"),
+    )
+)]
+pub async fn edit_song(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Body(input): Body<EditSong>,
+) -> Reply<SongDetails> {
+    let title = text(&input.title, "a title")?;
+    let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (old_title, can_edit) = find_song(&mut db, &user, &id).await?;
+    if !can_edit {
+        return Err(ApiError::Forbidden);
+    }
+    history::begin(&mut db, &user.account.id, "edit_song", &old_title).await?;
+    sqlx::query("UPDATE recordings SET title = ?2 WHERE id = ?1 AND title <> ?2")
+        .bind(&id)
+        .bind(&title)
+        .execute(&mut *db)
+        .await?;
+    set_credits(&mut db, "recording", &id, &input.artists).await?;
+    if let Some(tags) = &input.tags {
+        set_tags(&mut db, &id, tags).await?;
+    }
+    history::finish(&mut db).await?;
+    search::index_songs(&mut db, std::slice::from_ref(&id)).await?;
+    search::prune(&mut db).await?;
+    let song = load_song(&mut db, &id).await?;
+    db.commit().await?;
+    Ok(Json(song))
 }
 
 /// Stores lyrics, or removes them if there is only white space.
@@ -371,6 +464,8 @@ pub async fn merge_songs(
         "UPDATE playlist_songs SET recording_id = ?1 WHERE recording_id = ?2",
         "INSERT INTO lyrics SELECT ?1, text FROM lyrics WHERE recording_id = ?2
             AND NOT EXISTS (SELECT 1 FROM lyrics WHERE recording_id = ?1)",
+        "INSERT INTO song_tags SELECT ?1, tag_id FROM song_tags WHERE recording_id = ?2
+            AND tag_id NOT IN (SELECT tag_id FROM song_tags WHERE recording_id = ?1)",
         "DELETE FROM recordings WHERE id = ?2 AND id <> ?1",
     ] {
         sqlx::query(sql)

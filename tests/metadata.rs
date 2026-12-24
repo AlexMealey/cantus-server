@@ -560,3 +560,31 @@ async fn music_is_looked_up_online_once_allowed() {
         .await;
     assert_eq!(server.get(&ben, "/lookup").await["enabled"], false);
 }
+
+#[tokio::test]
+async fn one_song_can_be_corrected() {
+    let (server, root) = Server::new().await;
+    let ben = server.join(&root, "ben", "contributor").await;
+    let eve = server.join(&root, "eve", "contributor").await;
+    let (album, songs) = server.album(&ben).await;
+    let path = format!("/recordings/{}", songs[0]);
+    let before = server.get(&eve, &path).await;
+    assert_eq!(before["added_by"], album["release"]["added_by"]);
+    let change = json!({"title": " Other  name ", "artists": ["New", "Newer"]});
+    server
+        .fails("PUT", &path, &eve.access, change.clone(), "forbidden")
+        .await;
+    server.ok(&ben, "PUT", &path, change).await;
+    let after = server.get(&eve, &path).await;
+    assert_eq!(after["title"], "Other name");
+    assert_eq!(after["artists"][1]["name"], "Newer");
+    assert_eq!(
+        server.reload(&ben, &album).await["tracks"][0]["title"],
+        "Other name"
+    );
+    assert_eq!(server.found(&ben, "other").await.0, 1);
+    assert_eq!(server.found(&ben, "newer").await, (1, 0, 1));
+    assert_eq!(server.undo(&ben).await, 204);
+    assert_eq!(server.get(&eve, &path).await, before);
+    assert_eq!(server.found(&ben, "newer").await, (0, 0, 0));
+}

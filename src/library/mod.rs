@@ -3,7 +3,9 @@
 pub mod audio;
 pub mod fingerprint;
 pub mod history;
+pub mod related;
 pub mod search;
+pub mod tags;
 pub mod token;
 
 use std::{

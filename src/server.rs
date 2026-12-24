@@ -58,6 +58,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
         backups: Arc::new(Backups::new(&config.data_dir)),
         limiter: Default::default(),
         parties: Default::default(),
+        tagging: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
         behind_proxy: config.behind_proxy,
         db: db.clone(),

@@ -1,4 +1,4 @@
-//! Asks MusicBrainz, the Cover Art Archive and LRCLIB about music. All requests
+//! Asks MusicBrainz, the Cover Art Archive, LRCLIB and Last.fm about music. All requests
 //! come from the server, because MusicBrainz allows one per second per address
 //! and wants to know whom to contact about them.
 
@@ -34,6 +34,7 @@ pub struct Lookup {
     pub musicbrainz: Service,
     pub cover_art: Service,
     pub lrclib: Service,
+    pub lastfm: Service,
     cache: SyncMutex<HashMap<Url, (Instant, Vec<u8>)>>,
 }
 
@@ -74,6 +75,7 @@ impl Lookup {
             musicbrainz: Service::new("MusicBrainz", &services.musicbrainz, 1100),
             cover_art: Service::new("The Cover Art Archive", &services.cover_art, 500),
             lrclib: Service::new("LRCLIB", &services.lrclib, 300),
+            lastfm: Service::new("Last.fm", &services.lastfm, 300),
             cache: Default::default(),
         })
     }

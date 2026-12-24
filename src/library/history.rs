@@ -16,7 +16,7 @@ pub async fn begin(
     user_id: &str,
     kind: &str,
     summary: &str,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<i64> {
     let id =
         sqlx::query("INSERT INTO changes (user_id, kind, summary, created_at) VALUES (?, ?, ?, ?)")
             .bind(user_id)
@@ -30,7 +30,28 @@ pub async fn begin(
         .bind(id)
         .execute(db)
         .await?;
-    Ok(())
+    Ok(id)
+}
+
+/// Continues a change from an earlier transaction, or begins a new one if it
+/// was undone meanwhile. Returns its ID.
+pub async fn resume(
+    db: &mut SqliteConnection,
+    change: Option<i64>,
+    user_id: &str,
+    kind: &str,
+    summary: &str,
+) -> sqlx::Result<i64> {
+    let continued = sqlx::query(
+        "UPDATE current_change SET change_id = ?1 WHERE EXISTS (SELECT 1 FROM changes WHERE id = ?1)",
+    )
+    .bind(change)
+    .execute(&mut *db)
+    .await?;
+    match change {
+        Some(id) if continued.rows_affected() == 1 => Ok(id),
+        _ => begin(db, user_id, kind, summary).await,
+    }
 }
 
 /// Drops the change again if nothing was different.

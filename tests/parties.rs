@@ -12,10 +12,14 @@ struct Socket(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Socket {
     async fn open(address: SocketAddr, party: &str, token: &str) -> Self {
-        let url = format!("ws://{address}/api/v1/parties/{party}/socket");
-        let mut socket = Self(connect_async(url).await.unwrap().0);
+        let mut socket = Self::connect(address, party).await;
         socket.send(json!({"type": "hello", "token": token})).await;
         socket
+    }
+
+    async fn connect(address: SocketAddr, party: &str) -> Self {
+        let url = format!("ws://{address}/api/v1/parties/{party}/socket");
+        Self(connect_async(url).await.unwrap().0)
     }
 
     async fn send(&mut self, message: Value) {
@@ -64,8 +68,12 @@ async fn listen(server: &Server) -> SocketAddr {
 }
 
 async fn create(server: &Server, device: &Device) -> String {
+    create_with(server, device, Value::Null).await
+}
+
+async fn create_with(server: &Server, device: &Device, options: Value) -> String {
     let (status, party) = server
-        .call("POST", "/parties", &device.access, Value::Null)
+        .call("POST", "/parties", &device.access, options)
         .await;
     assert_eq!(status, 200, "{party}");
     party["id"].as_str().unwrap().into()
@@ -217,4 +225,98 @@ async fn a_short_interruption_changes_nothing() {
         .state(|state| state["members"][0]["connected"] == true)
         .await;
     assert_eq!(state["members"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_private_party_shows_itself_only_to_invited_people() {
+    let (server, root) = Server::new().await;
+    let ana = server.join(&root, "ana", "listener").await;
+    let ben = server.join(&root, "ben", "listener").await;
+    let address = listen(&server).await;
+    let options = json!({"private": true, "invited": [ana.id, "nobody"]});
+    let party = create_with(&server, &root, options).await;
+    let mut host = Socket::open(address, &party, &root.access).await;
+    let state = host.state(|_| true).await;
+    assert_eq!(state["invited"], json!([{"id": ana.id, "username": "ana"}]));
+    assert_eq!(server.get(&ben, "/parties").await, json!([]));
+    let seen = server.get(&ana, "/parties").await;
+    assert_eq!(
+        (&seen[0]["invited"], &seen[0]["private"]),
+        (&json!(true), &json!(true))
+    );
+    let mut stranger = Socket::open(address, &party, &ben.access).await;
+    assert_eq!(stranger.next().await, json!({"type": "ended"}));
+
+    let mut guest = Socket::open(address, &party, &ana.access).await;
+    guest.state(|_| true).await;
+    guest
+        .refused(json!({"type": "invite", "user_ids": [ben.id]}))
+        .await;
+    host.send(json!({"type": "invite", "user_ids": [ben.id]}))
+        .await;
+    host.state(|state| state["invited"].as_array().unwrap().len() == 2)
+        .await;
+    let mut late = Socket::open(address, &party, &ben.access).await;
+    late.state(|_| true).await;
+    host.send(json!({"type": "uninvite", "user_id": ben.id}))
+        .await;
+    late.until(|message| message["type"] == "ended").await;
+    host.send(json!({"type": "set_private", "private": false}))
+        .await;
+    host.state(|state| state["private"] == false).await;
+    let seen = server.get(&ben, "/parties").await;
+    assert_eq!(seen[0]["invited"], false);
+}
+
+#[tokio::test]
+async fn a_screen_is_steered_by_its_owner_and_guests() {
+    let (server, root) = Server::new().await;
+    let ana = server.join(&root, "ana", "listener").await;
+    let ben = server.join(&root, "ben", "listener").await;
+    let (_, songs) = server.album(&root).await;
+    let address = listen(&server).await;
+    let bad = json!({"kind": "screen", "name": " "});
+    server
+        .fails("POST", "/parties", &ana.access, bad, "invalid_request")
+        .await;
+    let options = json!({"kind": "screen", "name": "TV", "invited": [ben.id]});
+    let screen = create_with(&server, &ana, options).await;
+    assert_eq!(
+        server.get(&ana, "/parties").await,
+        json!([]),
+        "nothing plays yet"
+    );
+
+    let mut tv = Socket::connect(address, &screen).await;
+    tv.send(json!({"type": "hello", "token": ana.access, "speaker": true}))
+        .await;
+    let state = tv.state(|_| true).await;
+    assert_eq!(
+        (&state["kind"], &state["speaker"]),
+        (&json!("screen"), &json!(true))
+    );
+    assert_eq!(server.get(&ben, "/parties").await[0]["name"], "TV");
+    assert_eq!(server.get(&root, "/parties").await, json!([]));
+
+    // A guest adds songs. The first one starts as soon as the screen has it.
+    let mut guest = Socket::open(address, &screen, &ben.access).await;
+    let add = |song: &String, next: bool| json!({"type": "enqueue", "recording_ids": [song], "next": next});
+    guest.send(add(&songs[0], false)).await;
+    let state = tv.state(|state| state["waiting"] == true).await;
+    tv.send(json!({"type": "ready", "turn": state["turn"]}))
+        .await;
+    guest
+        .state(|state| state["playing"] == true && state["waiting"] == false)
+        .await;
+    guest.refused(add(&songs[1], true)).await;
+    guest.refused(json!({"type": "volume", "level": 0.1})).await;
+
+    let mut phone = Socket::open(address, &screen, &ana.access).await;
+    phone.send(json!({"type": "volume", "level": 0.4})).await;
+    tv.state(|state| state["volume"] == 0.4).await;
+    phone.send(json!({"type": "leave"})).await;
+    phone.until(|message| message["type"] == "ended").await;
+    assert_eq!(server.get(&ben, "/parties").await[0]["kind"], "screen");
+    tv.send(json!({"type": "end"})).await;
+    guest.until(|message| message["type"] == "ended").await;
 }

@@ -21,7 +21,7 @@ use crate::{
 pub struct Change {
     id: i64,
     /// `edit_album`, `delete_album`, `merge_albums`, `edit_artist`,
-    /// `merge_artists`, `merge_songs` or `edit_lyrics`
+    /// `merge_artists`, `merge_songs`, `edit_song`, `edit_lyrics` or `find_tags`
     kind: String,
     /// What it was about, such as an album's title
     summary: String,

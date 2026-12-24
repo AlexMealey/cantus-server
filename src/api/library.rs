@@ -17,6 +17,7 @@ use super::{
     AppState,
     extract::{Body, Query, RawImage},
     songs,
+    tags::{NewTag, TAGS, Tags, set_tags},
 };
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
@@ -112,6 +113,10 @@ pub struct Track {
     artists: Artists,
     #[schema(value_type = AudioInfo)]
     audio: SqlJson<AudioInfo>,
+    /// Account ID of whoever added the song
+    added_by: String,
+    #[schema(value_type = Vec<super::tags::Tag>)]
+    tags: Tags,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -289,6 +294,9 @@ pub struct NewTrack {
     title: String,
     artists: Vec<String>,
     lyrics: Option<String>,
+    /// Ignored if the song is in the library already, like the lyrics
+    #[serde(default)]
+    tags: Vec<NewTag>,
     /// See `setFingerprint`
     fingerprint: Option<String>,
 }
@@ -489,6 +497,9 @@ async fn add_track(
     if let Some(lyrics) = track.lyrics.as_ref().filter(|_| is_new) {
         songs::save_lyrics(db, &recording_id, lyrics).await?;
     }
+    if is_new {
+        set_tags(db, &recording_id, &track.tags).await?;
+    }
     Ok(())
 }
 
@@ -498,21 +509,22 @@ pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<Release
         .fetch_optional(&mut *db)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let tracks = sqlx::query_as(
+    let tracks = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT release_tracks.id, recording_id, disc, number,
-            coalesce(release_tracks.title, recordings.title) AS title,
+            coalesce(release_tracks.title, recordings.title) AS title, added_by,
             (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
                 (SELECT artists.id, artists.name FROM recording_credits
                  JOIN artists ON artists.id = artist_id
                  WHERE recording_id = recordings.id ORDER BY position)) AS artists,
             json_object('id', audio_files.id, 'format', format, 'size', size,
                 'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
-                'channels', channels, 'bit_depth', bit_depth) AS audio
+                'channels', channels, 'bit_depth', bit_depth) AS audio,
+            {TAGS} AS tags
          FROM release_tracks
          JOIN recordings ON recordings.id = recording_id
          JOIN audio_files ON audio_files.id = audio_file_id
          WHERE release_id = ? ORDER BY disc, number",
-    )
+    )))
     .bind(id)
     .fetch_all(&mut *db)
     .await?;

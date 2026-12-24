@@ -1079,6 +1079,82 @@
         ]
       }
     },
+    "/api/v1/lookup/tags": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find tags for an album or a song",
+        "operationId": "lookupTags",
+        "parameters": [
+          {
+            "name": "artist",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "album",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tracks",
+            "in": "query",
+            "description": "Number of songs on the album",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "title",
+            "in": "query",
+            "description": "For tags of one song",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Suggestions from MusicBrainz, and from Last.fm if there is a key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FoundTag"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/me": {
       "get": {
         "tags": [
@@ -1353,8 +1429,8 @@
         "tags": [
           "parties"
         ],
-        "summary": "List running parties",
-        "description": "Everyone with an account can join them.",
+        "summary": "List running parties and screens",
+        "description": "Leaves out private parties and screens that you are not invited to.",
         "operationId": "listParties",
         "responses": {
           "200": {
@@ -1381,9 +1457,25 @@
         "tags": [
           "parties"
         ],
-        "summary": "Start a party",
-        "description": "Connect to it afterwards, to join it as its host. It ends ten minutes after\nthe last person has left.",
+        "summary": "Start a party or share a screen",
+        "description": "Connect to it afterwards, to join it as its host. It ends ten minutes after\nthe last person has left, or the screen's device.",
         "operationId": "createParty",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PartyOptions"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Started, without songs",
@@ -1433,7 +1525,7 @@
         ],
         "responses": {
           "101": {
-            "description": "Connected. If the party is over, `ended` follows"
+            "description": "Connected. If the party is over or not for you, `ended` follows"
           },
           "422": {
             "description": "Not a WebSocket request",
@@ -1958,6 +2050,108 @@
         ]
       }
     },
+    "/api/v1/recordings/{id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get a song",
+        "description": "With its own title. Albums can name it differently.",
+        "operationId": "getSong",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The song",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SongDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such song",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Change a song",
+        "description": "Albums that name it differently keep their title.",
+        "operationId": "editSong",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditSong"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed; can be undone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SongDetails"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Invalid, not yours, or no such song",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/recordings/{id}/lyrics": {
       "get": {
         "tags": [
@@ -2086,6 +2280,55 @@
           },
           "4XX": {
             "description": "No such song, or needs `merge`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/related": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Find songs that go with others",
+        "operationId": "findRelated",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RelatedQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The best first, a little different each time",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Song"
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Too many songs",
             "content": {
               "application/json": {
                 "schema": {
@@ -2396,7 +2639,7 @@
           "library"
         ],
         "summary": "Search artists, albums and songs",
-        "description": "Returns the best 20 artists, 20 albums and 50 songs.",
+        "description": "Returns the best 20 artists, 20 albums, 50 songs and 10 tags.",
         "operationId": "search",
         "parameters": [
           {
@@ -2469,6 +2712,86 @@
           },
           "403": {
             "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/lastfm": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Ask whether Last.fm is set up",
+        "operationId": "getLastfmStatus",
+        "responses": {
+          "200": {
+            "description": "Status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LastfmStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Set the API key for Last.fm",
+        "operationId": "setLastfmKey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LastfmKey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LastfmStatus"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not a key, or not an administrator",
             "content": {
               "application/json": {
                 "schema": {
@@ -2604,6 +2927,179 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/tag-search": {
+      "get": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Get the progress of the search for tags",
+        "operationId": "getTagSearch",
+        "responses": {
+          "200": {
+            "description": "The current or last one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagSearch"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Find tags for songs without any",
+        "description": "Continues in the background. Everything it adds can be undone at once.",
+        "operationId": "startTagSearch",
+        "responses": {
+          "200": {
+            "description": "Started, or running already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagSearch"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Lookups are off, or not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Stop looking for tags",
+        "operationId": "stopTagSearch",
+        "responses": {
+          "204": {
+            "description": "Stops after the current album"
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tags": {
+      "get": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "List tags in use",
+        "operationId": "listTags",
+        "responses": {
+          "200": {
+            "description": "Most used first, at most 1000",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TagCount"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tags/{id}": {
+      "get": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Get a tag with albums and songs",
+        "operationId": "getTag",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tag",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No song has such a tag",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/uploads": {
@@ -3110,7 +3606,8 @@
           "artist",
           "releases",
           "appears_on",
-          "songs"
+          "songs",
+          "tags"
         ],
         "properties": {
           "appears_on": {
@@ -3136,6 +3633,13 @@
               "$ref": "#/components/schemas/Song"
             },
             "description": "At most 500"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagCount"
+            },
+            "description": "The ten most common ones of the songs"
           }
         }
       },
@@ -3285,7 +3789,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`edit_album`, `delete_album`, `merge_albums`, `edit_artist`,\n`merge_artists`, `merge_songs` or `edit_lyrics`"
+            "description": "`edit_album`, `delete_album`, `merge_albums`, `edit_artist`,\n`merge_artists`, `merge_songs`, `edit_song`, `edit_lyrics` or `find_tags`"
           },
           "summary": {
             "type": "string",
@@ -3442,6 +3946,35 @@
           }
         ]
       },
+      "EditSong": {
+        "type": "object",
+        "required": [
+          "title",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names in order; matching artists are reused"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/NewTag"
+            },
+            "description": "Stay as they are if left out"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "EditTrack": {
         "type": "object",
         "required": [
@@ -3468,6 +4001,16 @@
           "number": {
             "type": "integer",
             "format": "int64"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/NewTag"
+            },
+            "description": "Stay as they are if left out"
           },
           "title": {
             "type": "string"
@@ -3632,7 +4175,8 @@
           "title",
           "artists",
           "kind",
-          "tracks"
+          "tracks",
+          "tags"
         ],
         "properties": {
           "artists": {
@@ -3646,6 +4190,13 @@
           },
           "kind": {
             "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundTag"
+            },
+            "description": "Genres of the album, or of its artists if it has none"
           },
           "title": {
             "type": "string"
@@ -3663,6 +4214,26 @@
             ],
             "format": "int64",
             "description": "When the album first came out, not this edition"
+          }
+        }
+      },
+      "FoundTag": {
+        "type": "object",
+        "required": [
+          "name",
+          "kind",
+          "source"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/TagKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "`musicbrainz` or `lastfm`"
           }
         }
       },
@@ -3765,6 +4336,30 @@
             "format": "int64",
             "description": "Bytes",
             "minimum": 0
+          }
+        }
+      },
+      "LastfmKey": {
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "Empty removes it"
+          }
+        }
+      },
+      "LastfmStatus": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether there is a key. It is never shown again."
           }
         }
       },
@@ -4047,6 +4642,21 @@
           }
         }
       },
+      "NewTag": {
+        "type": "object",
+        "description": "A tag that may be new. A known one keeps its name and kind.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/TagKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "NewTrack": {
         "type": "object",
         "required": [
@@ -4084,6 +4694,13 @@
             "type": "integer",
             "format": "int64"
           },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewTag"
+            },
+            "description": "Ignored if the song is in the library already, like the lyrics"
+          },
           "title": {
             "type": "string"
           },
@@ -4103,6 +4720,10 @@
               "type"
             ],
             "properties": {
+              "speaker": {
+                "type": "boolean",
+                "description": "This device plays for a screen. Only its owner can say so."
+              },
               "token": {
                 "type": "string"
               },
@@ -4190,7 +4811,7 @@
           },
           {
             "type": "object",
-            "description": "Adds songs after the current one, or at the end.",
+            "description": "Adds songs after the current one, or at the end. Everyone may add songs\nto the end of a screen's queue.",
             "required": [
               "recording_ids",
               "next",
@@ -4216,7 +4837,29 @@
           },
           {
             "type": "object",
-            "description": "Leaves with all of this person's devices. Just closing the connection\nallows coming back within 30 seconds unnoticed.",
+            "description": "Only for the host. Invited people see the party or screen, also if it is private.",
+            "required": [
+              "user_ids",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "invite"
+                ]
+              },
+              "user_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Leaves with all of this person's devices, or only this one if it is a screen. Just closing the connection\nallows coming back within 30 seconds unnoticed.",
             "required": [
               "type"
             ],
@@ -4428,6 +5071,26 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "How loud a screen is, from 0 to 1. Parties ignore it.",
+            "required": [
+              "level",
+              "type"
+            ],
+            "properties": {
+              "level": {
+                "type": "number",
+                "format": "double"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "volume"
+                ]
+              }
+            }
           }
         ],
         "description": "Something that only people in control may do. `entry` identifies a place in\nthe queue, because the same song can be queued twice."
@@ -4494,6 +5157,44 @@
           },
           {
             "type": "object",
+            "description": "Only invited people see a private party. Those who are in it can stay.",
+            "required": [
+              "private",
+              "type"
+            ],
+            "properties": {
+              "private": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "set_private"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Also sends the person away from a screen or a private party.",
+            "required": [
+              "user_id",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "uninvite"
+                ]
+              },
+              "user_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "type"
             ],
@@ -4508,6 +5209,13 @@
           }
         ],
         "description": "Something that only the host may do."
+      },
+      "PartyKind": {
+        "type": "string",
+        "enum": [
+          "party",
+          "screen"
+        ]
       },
       "PartyLoop": {
         "type": "string",
@@ -4676,6 +5384,33 @@
         ],
         "description": "What a device receives."
       },
+      "PartyOptions": {
+        "type": "object",
+        "properties": {
+          "invited": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Account IDs",
+            "default": []
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PartyKind",
+            "default": "party"
+          },
+          "name": {
+            "type": "string",
+            "description": "Of a screen",
+            "default": ""
+          },
+          "private": {
+            "type": "boolean",
+            "description": "Only invited people see it. Screens always are.",
+            "default": false
+          }
+        }
+      },
       "PartyPerson": {
         "type": "object",
         "required": [
@@ -4695,6 +5430,12 @@
         "type": "object",
         "description": "Everything but the queue. While `playing` and not `waiting`, the song was\nat `position_ms` at the time `since_ms`, which can be slightly ahead.",
         "required": [
+          "kind",
+          "name",
+          "private",
+          "invited",
+          "volume",
+          "speaker",
           "host",
           "members",
           "everyone_controls",
@@ -4722,6 +5463,15 @@
           "host": {
             "$ref": "#/components/schemas/PartyPerson"
           },
+          "invited": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartyPerson"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PartyKind"
+          },
           "loop": {
             "$ref": "#/components/schemas/PartyLoop"
           },
@@ -4731,12 +5481,19 @@
               "$ref": "#/components/schemas/PartyMember"
             }
           },
+          "name": {
+            "type": "string",
+            "description": "Of a screen"
+          },
           "playing": {
             "type": "boolean"
           },
           "position_ms": {
             "type": "integer",
             "format": "int64"
+          },
+          "private": {
+            "type": "boolean"
           },
           "shuffle": {
             "type": "boolean"
@@ -4745,11 +5502,20 @@
             "type": "integer",
             "format": "int64"
           },
+          "speaker": {
+            "type": "boolean",
+            "description": "Whether the device that plays for a screen is connected"
+          },
           "turn": {
             "type": "integer",
             "format": "int64",
             "description": "Changes with every new start or jump",
             "minimum": 0
+          },
+          "volume": {
+            "type": "number",
+            "format": "double",
+            "description": "Of a screen, from 0 to 1"
           },
           "waiting": {
             "type": "boolean",
@@ -4761,6 +5527,10 @@
         "type": "object",
         "required": [
           "id",
+          "kind",
+          "name",
+          "private",
+          "invited",
           "host",
           "listeners"
         ],
@@ -4771,9 +5541,23 @@
           "id": {
             "type": "string"
           },
+          "invited": {
+            "type": "boolean",
+            "description": "Whether the host has invited you"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PartyKind"
+          },
           "listeners": {
             "type": "integer",
             "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Of a screen"
+          },
+          "private": {
+            "type": "boolean"
           },
           "song": {
             "oneOf": [
@@ -4888,7 +5672,8 @@
         "type": "object",
         "required": [
           "playlist",
-          "songs"
+          "songs",
+          "tags"
         ],
         "properties": {
           "playlist": {
@@ -4900,6 +5685,13 @@
               "$ref": "#/components/schemas/Song"
             },
             "description": "In playing order"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagCount"
+            },
+            "description": "The ten most common ones of the songs"
           }
         }
       },
@@ -4911,6 +5703,45 @@
         "properties": {
           "refresh_token": {
             "type": "string"
+          }
+        }
+      },
+      "RelatedQuery": {
+        "type": "object",
+        "required": [
+          "songs",
+          "limit"
+        ],
+        "properties": {
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "More recordings to leave out"
+          },
+          "fill": {
+            "type": "boolean",
+            "description": "Add any other songs if too few are related"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Up to 50",
+            "minimum": 0
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Recordings that the others should go with"
+          },
+          "tag_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only songs with this tag"
           }
         }
       },
@@ -5078,7 +5909,8 @@
         "required": [
           "artists",
           "releases",
-          "songs"
+          "songs",
+          "tags"
         ],
         "properties": {
           "artists": {
@@ -5097,6 +5929,12 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Song"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagCount"
             }
           }
         }
@@ -5202,9 +6040,14 @@
           "title",
           "artists",
           "album",
-          "audio"
+          "audio",
+          "added_by"
         ],
         "properties": {
+          "added_by": {
+            "type": "string",
+            "description": "Account ID"
+          },
           "album": {
             "$ref": "#/components/schemas/SongAlbum",
             "description": "The album it is shown with, if it is on several"
@@ -5247,6 +6090,27 @@
           }
         }
       },
+      "SongDetails": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Song"
+          },
+          {
+            "type": "object",
+            "required": [
+              "tags"
+            ],
+            "properties": {
+              "tags": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                }
+              }
+            }
+          }
+        ]
+      },
       "SongPair": {
         "type": "object",
         "required": [
@@ -5262,6 +6126,119 @@
           }
         }
       },
+      "Tag": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TagKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "TagCount": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "song_count"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TagKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "song_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TagDetails": {
+        "type": "object",
+        "required": [
+          "tag",
+          "releases",
+          "songs"
+        ],
+        "properties": {
+          "releases": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            },
+            "description": "Albums where at least half of the songs have it, at most 100"
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            },
+            "description": "At most 500"
+          },
+          "tag": {
+            "$ref": "#/components/schemas/TagCount"
+          }
+        }
+      },
+      "TagKind": {
+        "type": "string",
+        "enum": [
+          "genre",
+          "mood",
+          "other"
+        ]
+      },
+      "TagSearch": {
+        "type": "object",
+        "required": [
+          "running",
+          "done",
+          "total",
+          "tagged"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "description": "Albums looked at so far",
+            "minimum": 0
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it stopped early"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "tagged": {
+            "type": "integer",
+            "description": "Albums that got tags",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "Track": {
         "type": "object",
         "required": [
@@ -5271,9 +6248,15 @@
           "number",
           "title",
           "artists",
-          "audio"
+          "audio",
+          "added_by",
+          "tags"
         ],
         "properties": {
+          "added_by": {
+            "type": "string",
+            "description": "Account ID of whoever added the song"
+          },
           "artists": {
             "type": "array",
             "items": {
@@ -5297,6 +6280,12 @@
           "recording_id": {
             "type": "string",
             "description": "The song itself, which can be on several albums"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Tag"
+            }
           },
           "title": {
             "type": "string"

@@ -10,6 +10,7 @@ use super::{
     AppState,
     extract::Query,
     library::{ArtistRef, Artists, AudioInfo, Paging, RELEASE, Release},
+    tags::{COUNTED, TagCount},
 };
 use crate::{
     auth::session::CurrentUser,
@@ -36,10 +37,13 @@ pub struct Song {
     album: SqlJson<SongAlbum>,
     #[schema(value_type = AudioInfo)]
     pub(super) audio: SqlJson<AudioInfo>,
+    /// Account ID
+    added_by: String,
 }
 
 /// The columns of `Song`, for a query on `recordings`.
 pub const SONG: &str = "SELECT recordings.id AS recording_id, recordings.title AS title,
+    recordings.added_by AS added_by,
     (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
         (SELECT artists.id, artists.name FROM recording_credits
          JOIN artists ON artists.id = artist_id
@@ -87,6 +91,8 @@ pub struct ArtistDetails {
     appears_on: Vec<Release>,
     /// At most 500
     songs: Vec<Song>,
+    /// The ten most common ones of the songs
+    tags: Vec<TagCount>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -94,6 +100,7 @@ pub struct SearchResults {
     artists: Vec<Artist>,
     releases: Vec<Release>,
     songs: Vec<Song>,
+    tags: Vec<TagCount>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -105,7 +112,7 @@ pub struct SearchQuery {
 
 /// Search artists, albums and songs
 ///
-/// Returns the best 20 artists, 20 albums and 50 songs.
+/// Returns the best 20 artists, 20 albums, 50 songs and 10 tags.
 #[utoipa::path(
     get, path = "/search", operation_id = "search", tag = "library",
     security(("bearer" = [])),
@@ -122,6 +129,7 @@ pub async fn search(
             artists: vec![],
             releases: vec![],
             songs: vec![],
+            tags: vec![],
         }));
     };
     let ranked = |select: &str, table: &str, kind: &str, limit: i64| {
@@ -145,6 +153,13 @@ pub async fn search(
             .bind(&query)
             .fetch_all(&mut *db)
             .await?,
+        tags: sqlx::query_as(AssertSqlSafe(format!(
+            "{COUNTED} WHERE tags.id IN (SELECT id FROM search WHERE search MATCH ? AND kind = 'tag')
+             GROUP BY tags.id ORDER BY song_count DESC, key LIMIT 10"
+        )))
+        .bind(&query)
+        .fetch_all(&mut *db)
+        .await?,
     }))
 }
 
@@ -223,7 +238,15 @@ pub async fn get_artist(
     .bind(&id)
     .fetch_all(&mut *db)
     .await?;
+    let tags = sqlx::query_as(AssertSqlSafe(format!(
+        "{COUNTED} JOIN recording_credits USING (recording_id) WHERE artist_id = ?
+         GROUP BY tags.id ORDER BY song_count DESC, key LIMIT 10"
+    )))
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
     Ok(Json(ArtistDetails {
+        tags,
         artist,
         releases,
         appears_on,

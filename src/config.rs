@@ -31,6 +31,7 @@ pub struct Services {
     pub musicbrainz: Url,
     pub cover_art: Url,
     pub lrclib: Url,
+    pub lastfm: Url,
 }
 
 impl Config {
@@ -96,6 +97,7 @@ impl Config {
                 musicbrainz: service("CANTUS_MUSICBRAINZ_URL", "https://musicbrainz.org/ws/2")?,
                 cover_art: service("CANTUS_COVER_ART_URL", "https://coverartarchive.org")?,
                 lrclib: service("CANTUS_LRCLIB_URL", "https://lrclib.net/api")?,
+                lastfm: service("CANTUS_LASTFM_URL", "https://ws.audioscrobbler.com/2.0/")?,
             },
         })
     }

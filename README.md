@@ -29,7 +29,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
 | `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
-| `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
+| `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL`, `CANTUS_LASTFM_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
 Errors have one shape: `{"error": {"code": "not_found", "message": "..."}}`.
@@ -73,6 +73,15 @@ web address in the settings. The services receive that address, the server's IP
 address, and the titles and artists that people look up. Replies are cached for
 a day, and MusicBrainz gets at most one request per second.
 
+Tags are looked up at MusicBrainz too. An administrator can also enter a
+[Last.fm API key](https://www.last.fm/api/account/create), which adds suggested
+tags and similar artists. The key is never sent back to browsers. Last.fm's
+replies stay in memory for a day; only tags that a person accepts are stored.
+Read its [terms](https://www.last.fm/api/tos) first.
+
+The settings can also search tags for all untagged songs. That search only uses
+MusicBrainz, takes only confident matches and can be undone as a whole.
+
 ## Backups
 
 Every night after 3:00 UTC the server copies its database to `backups/` in the
@@ -99,8 +108,8 @@ sharing possible, everyone with an account can see the usernames of the others.
 
 ## Listening parties
 
-Everyone with an account can join a running party; starting one needs the
-`create_party` permission. The host decides who else may choose the music. The
+Everyone with an account can join a running party, unless it is private: then
+only invited people can see it. Starting one needs the `create_party` permission. The host decides who else may choose the music. The
 server only holds the queue, the position and who is there. Each device plays
 the song itself and follows the server's clock over a WebSocket
 (`/api/v1/parties/{id}/socket`). The messages are `PartyCommand` and
@@ -108,6 +117,11 @@ the song itself and follows the server's clock over a WebSocket
 
 Parties live in memory, so a restart ends them. An empty one ends after ten
 minutes.
+
+A screen is a party of one device, such as the one at a television. Only that
+device plays. Its owner and the people they invite steer it from their own
+devices, and invited people can only add songs unless the owner allows more.
+Everyone may share their own device this way.
 
 ## Deployment
 

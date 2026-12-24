@@ -1,7 +1,8 @@
 //! What a listening party is doing, as plain data without tasks or sockets.
+//! A screen is a party of one device that others only steer.
 //! Times are milliseconds on the server's own clock, passed in by the caller.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -28,6 +29,18 @@ pub enum Loop {
     Off,
     All,
     One,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = PartyKind)]
+pub enum Kind {
+    /// Every device plays along.
+    #[default]
+    Party,
+    /// Only one device of the host plays, such as the one at a television. The
+    /// others stay silent and choose the music.
+    Screen,
 }
 
 /// Something that only people in control may do. `entry` identifies a place in
@@ -64,6 +77,10 @@ pub enum Control {
     Loop {
         mode: Loop,
     },
+    /// How loud a screen is, from 0 to 1. Parties ignore it.
+    Volume {
+        level: f64,
+    },
 }
 
 /// Something that only the host may do.
@@ -71,9 +88,24 @@ pub enum Control {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[schema(as = PartyHostControl)]
 pub enum HostControl {
-    Allow { user_id: String, allowed: bool },
-    AllowEveryone { allowed: bool },
-    MakeHost { user_id: String },
+    Allow {
+        user_id: String,
+        allowed: bool,
+    },
+    AllowEveryone {
+        allowed: bool,
+    },
+    MakeHost {
+        user_id: String,
+    },
+    /// Only invited people see a private party. Those who are in it can stay.
+    SetPrivate {
+        private: bool,
+    },
+    /// Also sends the person away from a screen or a private party.
+    Uninvite {
+        user_id: String,
+    },
     End,
 }
 
@@ -96,6 +128,15 @@ pub struct PartyMember {
 /// at `position_ms` at the time `since_ms`, which can be slightly ahead.
 #[derive(Serialize, ToSchema)]
 pub struct PartyState {
+    kind: Kind,
+    /// Of a screen
+    name: String,
+    private: bool,
+    invited: Vec<PartyPerson>,
+    /// Of a screen, from 0 to 1
+    volume: f64,
+    /// Whether the device that plays for a screen is connected
+    speaker: bool,
     host: PartyPerson,
     members: Vec<PartyMember>,
     everyone_controls: bool,
@@ -130,6 +171,15 @@ struct Member {
 pub struct NotAllowed;
 
 pub struct Room<S> {
+    pub kind: Kind,
+    pub name: String,
+    pub private: bool,
+    invited: BTreeMap<String, PartyPerson>,
+    /// Were in it when it became private
+    welcome: BTreeSet<String>,
+    volume: f64,
+    /// The connection that plays for a screen
+    speaker: Option<u64>,
     pub host: PartyPerson,
     members: Vec<Member>,
     everyone_controls: bool,
@@ -167,6 +217,13 @@ fn random(below: usize) -> usize {
 impl<S> Room<S> {
     pub fn new(host: PartyPerson, now: i64) -> Self {
         Self {
+            kind: Kind::Party,
+            name: String::new(),
+            private: false,
+            invited: BTreeMap::new(),
+            welcome: BTreeSet::new(),
+            volume: 1.0,
+            speaker: None,
             host,
             members: Vec::new(),
             everyone_controls: false,
@@ -190,6 +247,12 @@ impl<S> Room<S> {
 
     pub fn state(&self) -> PartyState {
         PartyState {
+            kind: self.kind,
+            name: self.name.clone(),
+            private: self.private,
+            invited: self.invited.values().cloned().collect(),
+            volume: self.volume,
+            speaker: self.speaker.is_some(),
             host: self.host.clone(),
             members: self
                 .members
@@ -216,10 +279,6 @@ impl<S> Room<S> {
         self.items.get(self.index)
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
-    }
-
     pub fn listeners(&self) -> usize {
         self.members.len()
     }
@@ -236,15 +295,55 @@ impl<S> Room<S> {
 
     // People
 
+    pub fn is_screen(&self) -> bool {
+        self.kind == Kind::Screen
+    }
+
+    pub fn is_invited(&self, user: &str) -> bool {
+        self.invited.contains_key(user)
+    }
+
+    pub fn may_join(&self, user: &str) -> bool {
+        let open = !self.is_screen() && !self.private;
+        open || self.host.id == user || self.is_invited(user) || self.welcome.contains(user)
+    }
+
+    /// Whether it should be offered to people: there is someone to listen to.
+    pub fn is_running(&self) -> bool {
+        let present = match self.kind {
+            Kind::Party => !self.members.is_empty(),
+            Kind::Screen => self.speaker.is_some(),
+        };
+        present && !self.ended
+    }
+
+    pub fn invite(&mut self, people: Vec<PartyPerson>) {
+        let people = people
+            .into_iter()
+            .filter(|person| person.id != self.host.id);
+        let people: Vec<_> = people.map(|person| (person.id.clone(), person)).collect();
+        self.invited.extend(people);
+    }
+
+    /// Makes one connection the only one that plays, if it belongs to the host.
+    pub fn speak(&mut self, user: &str, connection: u64) {
+        if self.is_screen() && self.host.id == user {
+            self.speaker = Some(connection);
+            self.empty_since = None;
+        }
+    }
+
     pub fn join(&mut self, person: PartyPerson, connection: u64) {
-        self.empty_since = None;
+        if !self.is_screen() {
+            self.empty_since = None;
+        }
         let known = |member: &&mut Member| member.person.id == person.id;
         if let Some(member) = self.members.iter_mut().find(known) {
             member.connections.insert(connection, 0);
             member.gone_since = None;
         } else {
             // Nobody was left to take over when the host went.
-            if !self.is_here(&self.host.id) && self.may_control(&person.id) {
+            if !self.is_screen() && !self.is_here(&self.host.id) && self.may_control(&person.id) {
                 self.make_host(person.clone());
             }
             self.members.push(Member {
@@ -256,6 +355,10 @@ impl<S> Room<S> {
     }
 
     pub fn disconnect(&mut self, connection: u64, now: i64) {
+        if self.speaker == Some(connection) {
+            self.speaker = None;
+            self.empty_since = Some(now);
+        }
         for member in &mut self.members {
             if member.connections.remove(&connection).is_some() && member.connections.is_empty() {
                 member.gone_since = Some(now);
@@ -264,13 +367,27 @@ impl<S> Room<S> {
         self.start_if_ready(now);
     }
 
-    /// Leaves with every device.
-    pub fn leave(&mut self, user: &str, now: i64) {
+    /// Leaves with every device, or with this one if they only steer a screen.
+    pub fn leave(&mut self, user: &str, connection: u64, now: i64) {
+        if self.is_screen() {
+            self.disconnect(connection, now);
+            self.members
+                .retain(|member| member.person.id != user || !member.connections.is_empty());
+            return;
+        }
+        self.remove(user, now);
+    }
+
+    fn remove(&mut self, user: &str, now: i64) {
         self.members.retain(|member| member.person.id != user);
         self.after_leaving(now);
     }
 
     fn after_leaving(&mut self, now: i64) {
+        // It goes on without people.
+        if self.is_screen() {
+            return;
+        }
         if self.members.is_empty() {
             self.empty_since.get_or_insert(now);
         }
@@ -295,11 +412,17 @@ impl<S> Room<S> {
     /// The old host can still choose the music.
     fn make_host(&mut self, person: PartyPerson) {
         self.controllers.insert(self.host.id.clone());
+        self.welcome.insert(self.host.id.clone());
         self.host = person;
     }
 
     pub fn may_control(&self, user: &str) -> bool {
         self.everyone_controls || self.host.id == user || self.controllers.contains(user)
+    }
+
+    /// Everyone who is let in may add songs to the end of a screen's queue.
+    pub fn may_add(&self, user: &str) -> bool {
+        self.may_control(user) || (self.is_screen() && self.may_join(user))
     }
 
     pub fn host_control(
@@ -320,6 +443,23 @@ impl<S> Room<S> {
                 }
             }
             HostControl::AllowEveryone { allowed } => self.everyone_controls = allowed,
+            HostControl::SetPrivate { private } => {
+                self.private = private;
+                if private {
+                    let here = self.members.iter().map(|member| member.person.id.clone());
+                    self.welcome.extend(here);
+                }
+            }
+            HostControl::Uninvite { user_id } => {
+                self.invited.remove(&user_id);
+                self.welcome.remove(&user_id);
+                if !self.may_join(&user_id) {
+                    self.controllers.remove(&user_id);
+                    self.remove(&user_id, now);
+                }
+            }
+            // A screen belongs to the person whose device it is.
+            HostControl::MakeHost { .. } if self.is_screen() => {}
             HostControl::MakeHost { user_id } => {
                 let found = self.members.iter().find(|m| m.person.id == user_id);
                 if let Some(person) = found.map(|member| member.person.clone()) {
@@ -364,12 +504,18 @@ impl<S> Room<S> {
     }
 
     fn start_if_ready(&mut self, now: i64) {
-        let mut turns = self.members.iter().flat_map(|m| m.connections.values());
-        let everyone = turns.all(|turn| *turn == self.turn);
-        let connected = self.members.iter().any(|m| !m.connections.is_empty());
+        let mut connections = self.members.iter().flat_map(|m| &m.connections);
+        let ready = |turn: &u64| *turn == self.turn;
+        let ready = match self.kind {
+            Kind::Party => {
+                let connected = connections.clone().next().is_some();
+                connected && connections.all(|(_, turn)| ready(turn))
+            }
+            Kind::Screen => connections.any(|(id, turn)| Some(*id) == self.speaker && ready(turn)),
+        };
         if self
             .waiting
-            .is_some_and(|deadline| (everyone && connected) || now >= deadline)
+            .is_some_and(|deadline| ready || now >= deadline)
         {
             self.waiting = None;
             self.since = now + LEAD;
@@ -387,6 +533,10 @@ impl<S> Room<S> {
         if self.empty_since.is_some_and(|since| now >= since + EMPTY) {
             self.ended = true;
         }
+        // Nobody hears a screen that has gone.
+        if self.lost_speaker().is_some_and(|at| now >= at) {
+            self.pause(now);
+        }
         self.start_if_ready(now);
         if self.song_end().is_some_and(|end| now >= end) {
             if self.advance() {
@@ -403,9 +553,18 @@ impl<S> Room<S> {
         members
             .filter_map(|member| member.gone_since.map(|since| since + GRACE))
             .chain(self.empty_since.map(|since| since + EMPTY))
+            .chain(self.lost_speaker())
             .chain(self.waiting)
             .chain(self.song_end())
             .min()
+    }
+
+    /// When to pause because the screen's device did not come back
+    fn lost_speaker(&self) -> Option<i64> {
+        let gone = self
+            .empty_since
+            .filter(|_| self.is_screen() && self.playing);
+        gone.map(|since| since + GRACE)
     }
 
     fn song_end(&self) -> Option<i64> {
@@ -567,6 +726,11 @@ impl<S> Room<S> {
             }
             Control::Shuffle { .. } => {}
             Control::Loop { mode } => self.looping = mode,
+            Control::Volume { level } => {
+                if level.is_finite() {
+                    self.volume = level.clamp(0.0, 1.0);
+                }
+            }
         }
         Ok(())
     }
@@ -809,13 +973,13 @@ mod tests {
     #[test]
     fn music_pauses_when_nobody_can_control_it() {
         let mut room = started();
-        room.leave("ana", 200 + LEAD + 2_000);
+        room.leave("ana", 1, 200 + LEAD + 2_000);
         assert_eq!((room.playing, room.position), (false, 2_000));
         room.join(person("ana"), 3);
         room.control("ana", Control::Resume, 5_000).unwrap();
         assert_eq!(room.host.id, "ana");
-        room.leave("ana", 6_000);
-        room.leave("ben", 6_000);
+        room.leave("ana", 3, 6_000);
+        room.leave("ben", 2, 6_000);
         assert_eq!(room.tick(6_000), Some(6_000 + EMPTY));
         room.tick(6_000 + EMPTY);
         assert!(room.ended);
@@ -835,5 +999,85 @@ mod tests {
             assert_ne!(room.current().unwrap().id, entry);
             assert_eq!(room.items.len(), 4);
         }
+    }
+
+    /// Ana's television is connection 1 and her phone 2. Ben is invited.
+    fn screen() -> Room<char> {
+        let mut room = Room::new(person("ana"), 0);
+        room.kind = Kind::Screen;
+        room.invite(vec![person("ben")]);
+        room.join(person("ana"), 1);
+        room.speak("ana", 1);
+        room.join(person("ana"), 2);
+        room.join(person("ben"), 3);
+        room.play(vec![('a', 60_000), ('b', 60_000)], Some(0), 0, 0);
+        room
+    }
+
+    #[test]
+    fn only_the_speaker_of_a_screen_matters() {
+        let mut room = screen();
+        room.ready(2, 1, 10);
+        assert!(room.state().waiting);
+        room.speak("ben", 3);
+        room.ready(3, 1, 20);
+        assert!(room.state().waiting, "only the owner has a screen");
+        room.ready(1, 1, 100);
+        assert!(!room.state().waiting);
+        // Phones come and go. Even without any, the music goes on.
+        room.leave("ana", 2, 200);
+        room.leave("ben", 3, 200);
+        room.tick(50_000);
+        assert!(room.playing && room.is_running());
+        assert_eq!(room.host.id, "ana");
+
+        room.disconnect(1, 50_000);
+        assert!(!room.is_running());
+        assert_eq!(room.tick(50_001), Some(60_000 + 100 + LEAD));
+        room.tick(50_000 + GRACE);
+        assert!(!room.playing && !room.ended);
+        room.join(person("ana"), 4);
+        room.speak("ana", 4);
+        assert!(room.is_running());
+        room.disconnect(4, 90_000);
+        room.tick(90_000 + EMPTY);
+        assert!(room.ended);
+    }
+
+    #[test]
+    fn guests_of_a_screen_add_songs_and_leave_when_uninvited() {
+        let mut room = screen();
+        assert!(room.may_add("ben") && !room.may_control("ben"));
+        assert!(!room.may_join("eva") && !room.may_add("eva"));
+        let volume = |level| Control::Volume { level };
+        assert!(room.control("ben", volume(0.2), 0).is_err());
+        room.control("ana", volume(7.0), 0).unwrap();
+        assert_eq!(room.volume, 1.0);
+        let user_id = "ben".to_owned();
+        room.host_control("ana", HostControl::MakeHost { user_id }, 0)
+            .unwrap();
+        assert_eq!(room.host.id, "ana");
+        let user_id = "ben".to_owned();
+        room.host_control("ana", HostControl::Uninvite { user_id }, 0)
+            .unwrap();
+        assert!(!room.may_join("ben"));
+        assert_eq!(room.members.len(), 1);
+    }
+
+    #[test]
+    fn a_private_party_keeps_who_is_in_it() {
+        let mut room = started();
+        assert!(room.may_join("eva"));
+        room.host_control("ana", HostControl::SetPrivate { private: true }, 0)
+            .unwrap();
+        assert!(room.may_join("ben") && !room.may_join("eva"));
+        room.invite(vec![person("eva"), person("ana")]);
+        assert!(room.is_invited("eva") && !room.is_invited("ana"));
+        // Someone who hands over the party can still come back.
+        let user_id = "ben".to_owned();
+        room.host_control("ana", HostControl::MakeHost { user_id }, 0)
+            .unwrap();
+        room.leave("ana", 1, 0);
+        assert!(room.may_join("ana"));
     }
 }

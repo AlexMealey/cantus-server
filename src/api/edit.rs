@@ -18,6 +18,7 @@ use super::{
         ReleaseDetails, ReleaseInfo, artist_ids, check_cover, delete_unused_songs, load_release,
         text,
     },
+    tags::{NewTag, set_tags},
 };
 use crate::{
     auth::{permissions::Permission, session::CurrentUser},
@@ -41,6 +42,8 @@ pub struct EditTrack {
     number: i64,
     title: String,
     artists: Vec<String>,
+    /// Stay as they are if left out
+    tags: Option<Vec<NewTag>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -56,7 +59,7 @@ struct OldTrack {
 }
 
 /// Replaces a list of credits if it differs.
-async fn set_credits(
+pub async fn set_credits(
     db: &mut SqliteConnection,
     owner: &'static str,
     id: &str,
@@ -176,9 +179,13 @@ pub async fn edit_release(
                 .await?;
         }
         let changed = set_credits(&mut db, "recording", &before.recording_id, &track.artists);
-        if changed.await? && !user.may_edit(&before.added_by) {
+        let mut changed = changed.await?;
+        if let Some(tags) = &track.tags {
+            changed |= set_tags(&mut db, &before.recording_id, tags).await?;
+        }
+        if changed && !user.may_edit(&before.added_by) {
             return Err(ApiError::invalid(format!(
-                "Someone else added \"{}\", so you cannot change its artists.",
+                "Someone else added \"{}\", so you cannot change its artists or tags.",
                 track.title
             )));
         }

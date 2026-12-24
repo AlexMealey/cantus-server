@@ -16,6 +16,7 @@ use super::{
     browse::{SONG, Song},
     extract::Body,
     library::text,
+    tags::{COUNTED, TagCount},
 };
 use crate::{
     auth::{now, session::CurrentUser},
@@ -101,6 +102,8 @@ pub struct PlaylistDetails {
     playlist: Playlist,
     /// In playing order
     songs: Vec<Song>,
+    /// The ten most common ones of the songs
+    tags: Vec<TagCount>,
 }
 
 type Reply<T> = Result<Json<T>, ApiError>;
@@ -217,7 +220,18 @@ pub async fn get_playlist(
     .bind(&id)
     .fetch_all(&mut *db)
     .await?;
-    Ok(Json(PlaylistDetails { playlist, songs }))
+    let tags = sqlx::query_as(AssertSqlSafe(format!(
+        "{COUNTED} JOIN playlist_songs USING (recording_id) WHERE playlist_id = ?
+         GROUP BY tags.id ORDER BY song_count DESC, key LIMIT 10"
+    )))
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
+    Ok(Json(PlaylistDetails {
+        playlist,
+        songs,
+        tags,
+    }))
 }
 
 /// Fields that are left out stay as they are.

@@ -1,6 +1,9 @@
 //! Listening parties. The server only holds what is playing and since when;
 //! every device plays the song itself. Parties live in memory and end when the
 //! server stops.
+//!
+//! A screen is a party of one device, such as the one at a television, that its
+//! owner and invited people steer from their own devices.
 
 mod room;
 
@@ -15,6 +18,7 @@ use std::{
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{
         Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
@@ -31,10 +35,11 @@ use tokio::{
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use self::room::{Control, HostControl, MAX_SONGS, PartyPerson, PartyState, Room};
+use self::room::{Control, HostControl, Kind, MAX_SONGS, PartyPerson, PartyState, Room};
 use super::{
     AppState,
     browse::{SONG, Song},
+    library::text,
 };
 use crate::{
     auth::{
@@ -66,7 +71,12 @@ pub enum PartyCommand {
 #[schema(as = PartyBasicCommand)]
 pub enum Basic {
     /// `token` is an access token.
-    Hello { token: String },
+    Hello {
+        token: String,
+        /// This device plays for a screen. Only its owner can say so.
+        #[serde(default)]
+        speaker: bool,
+    },
     /// Answered with `pong`, to compare clocks. `sent` can be any number.
     Ping { sent: f64 },
     /// The song of this turn has loaded.
@@ -78,12 +88,15 @@ pub enum Basic {
         #[serde(default)]
         position_ms: i64,
     },
-    /// Adds songs after the current one, or at the end.
+    /// Adds songs after the current one, or at the end. Everyone may add songs
+    /// to the end of a screen's queue.
     Enqueue {
         recording_ids: Vec<String>,
         next: bool,
     },
-    /// Leaves with all of this person's devices. Just closing the connection
+    /// Only for the host. Invited people see the party or screen, also if it is private.
+    Invite { user_ids: Vec<String> },
+    /// Leaves with all of this person's devices, or only this one if it is a screen. Just closing the connection
     /// allows coming back within 30 seconds unnoticed.
     Leave,
 }
@@ -229,18 +242,21 @@ impl Parties {
         self.open.lock().unwrap().get(id).cloned()
     }
 
-    fn create(self: &Arc<Self>, host: PartyPerson) -> Result<String, ApiError> {
+    fn create(self: &Arc<Self>, room: Room<Song>) -> Result<String, ApiError> {
         let mut open = self.open.lock().unwrap();
         // Someone who starts a new party does not come back to one that everyone has left.
         for party in open.values() {
-            party.change(|room, _| room.ended |= room.is_empty() && room.host.id == host.id);
+            party.change(|old, _| {
+                let same = old.host.id == room.host.id && old.kind == room.kind;
+                old.ended |= same && !old.is_running();
+            });
         }
         if open.len() >= MAX_PARTIES {
             return Err(ApiError::invalid("Too many parties are running already."));
         }
         let id = Uuid::new_v4().to_string();
         let party = Arc::new(Party {
-            room: Mutex::new(Room::new(host, self.clock.now())),
+            room: Mutex::new(room),
             clock: self.clock.clone(),
             snapshot: Default::default(),
             changed: Notify::new(),
@@ -258,15 +274,21 @@ impl Parties {
 #[derive(Serialize, ToSchema)]
 pub struct PartySummary {
     id: String,
+    kind: Kind,
+    /// Of a screen
+    name: String,
+    private: bool,
+    /// Whether the host has invited you
+    invited: bool,
     host: PartyPerson,
     listeners: usize,
     /// The current song
     song: Option<Song>,
 }
 
-/// List running parties
+/// List running parties and screens
 ///
-/// Everyone with an account can join them.
+/// Leaves out private parties and screens that you are not invited to.
 #[utoipa::path(
     get, path = "/parties", operation_id = "listParties", tag = "parties",
     security(("bearer" = [])),
@@ -274,15 +296,20 @@ pub struct PartySummary {
 )]
 pub async fn list_parties(
     State(state): State<AppState>,
-    _user: CurrentUser,
+    user: CurrentUser,
 ) -> Json<Vec<PartySummary>> {
+    let me = &user.account.id;
     let open = state.parties.open.lock().unwrap();
     let mut parties: Vec<_> = open
         .iter()
         .filter_map(|(id, party)| {
             let room = party.room.lock().unwrap();
-            (!room.is_empty() && !room.ended).then(|| PartySummary {
+            (room.is_running() && room.may_join(me)).then(|| PartySummary {
                 id: id.clone(),
+                kind: room.kind,
+                name: room.name.clone(),
+                private: room.private,
+                invited: room.is_invited(me),
                 host: room.host.clone(),
                 listeners: room.listeners(),
                 song: room.current().map(|entry| entry.song.clone()),
@@ -293,18 +320,35 @@ pub async fn list_parties(
     Json(parties)
 }
 
+#[derive(Default, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct PartyOptions {
+    #[schema(required = false)]
+    kind: Kind,
+    /// Of a screen
+    #[schema(required = false)]
+    name: String,
+    /// Only invited people see it. Screens always are.
+    #[schema(required = false)]
+    private: bool,
+    /// Account IDs
+    #[schema(required = false)]
+    invited: Vec<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct NewParty {
     id: String,
 }
 
-/// Start a party
+/// Start a party or share a screen
 ///
 /// Connect to it afterwards, to join it as its host. It ends ten minutes after
-/// the last person has left.
+/// the last person has left, or the screen's device.
 #[utoipa::path(
     post, path = "/parties", operation_id = "createParty", tag = "parties",
     security(("bearer" = [])),
+    request_body = Option<PartyOptions>,
     responses(
         (status = 200, body = NewParty, description = "Started, without songs"),
         (status = "4XX", body = ErrorBody, description = "Not permitted, or too many parties"),
@@ -313,10 +357,42 @@ pub struct NewParty {
 pub async fn create_party(
     State(state): State<AppState>,
     user: CurrentUser,
+    body: Bytes,
 ) -> Result<Json<NewParty>, ApiError> {
-    user.require(Permission::CreateParty)?;
-    let id = state.parties.create(person(&user))?;
+    let options: Option<PartyOptions> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| ApiError::invalid(format!("Not what a party needs: {error}")))?
+    };
+    let options = options.unwrap_or_default();
+    // A screen only shares someone's own device.
+    if options.kind == Kind::Party {
+        user.require(Permission::CreateParty)?;
+    }
+    let mut room = Room::new(person(&user), state.parties.clock.now());
+    room.kind = options.kind;
+    room.private = options.private;
+    if room.is_screen() {
+        room.name = text(&options.name, "a name")?;
+    }
+    room.invite(find_people(&state, &options.invited).await?);
+    let id = state.parties.create(room)?;
     Ok(Json(NewParty { id }))
+}
+
+/// Unknown and disabled accounts are left out.
+async fn find_people(state: &AppState, ids: &[String]) -> Result<Vec<PartyPerson>, ApiError> {
+    let people: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, username FROM users WHERE NOT disabled AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::json!(ids).to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let people = people.into_iter();
+    Ok(people
+        .map(|(id, username)| PartyPerson { id, username })
+        .collect())
 }
 
 fn person(user: &CurrentUser) -> PartyPerson {
@@ -334,7 +410,7 @@ fn person(user: &CurrentUser) -> PartyPerson {
     get, path = "/parties/{id}/socket", operation_id = "joinParty", tag = "parties",
     params(("id" = String, Path)),
     responses(
-        (status = 101, description = "Connected. If the party is over, `ended` follows"),
+        (status = 101, description = "Connected. If the party is over or not for you, `ended` follows"),
         (status = 422, body = ErrorBody, description = "Not a WebSocket request"),
     )
 )]
@@ -385,7 +461,8 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
     let Ok(Some(Ok(Message::Text(first)))) = first else {
         return Err(Closed);
     };
-    let Ok(PartyCommand::Basic(Basic::Hello { token })) = serde_json::from_str(&first) else {
+    let Ok(PartyCommand::Basic(Basic::Hello { token, speaker })) = serde_json::from_str(&first)
+    else {
         return Err(Closed);
     };
     let user = match CurrentUser::from_token(&state, &token).await {
@@ -395,7 +472,11 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
         }
         Err(_) => return Err(Closed),
     };
-    let Some(party) = state.parties.find(&id) else {
+    let me = person(&user);
+    let party = state.parties.find(&id);
+    // Uninvited people do not learn that a private party exists.
+    let party = party.filter(|party| party.room.lock().unwrap().may_join(&me.id));
+    let Some(party) = party else {
         return send(&mut sender, &json(&PartyMessage::Ended)).await;
     };
 
@@ -403,7 +484,12 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
         connection: state.parties.connections.fetch_add(1, Ordering::Relaxed),
         party: party.clone(),
     };
-    party.change(|room, _| room.join(person(&user), seat.connection));
+    party.change(|room, _| {
+        room.join(me.clone(), seat.connection);
+        if speaker {
+            room.speak(&me.id, seat.connection);
+        }
+    });
     let mut snapshots = party.snapshot.subscribe();
     snapshots.mark_changed();
     let mut queue_version = None;
@@ -413,7 +499,7 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
         tokio::select! {
             _ = snapshots.changed() => {
                 let snapshot = snapshots.borrow_and_update().clone();
-                if snapshot.ended {
+                if snapshot.ended || !party.room.lock().unwrap().may_join(&me.id) {
                     return send(&mut sender, &json(&PartyMessage::Ended)).await;
                 }
                 if queue_version != Some(snapshot.queue_version) {
@@ -431,7 +517,7 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
                 };
                 let reply = match serde_json::from_str(&text) {
                     Ok(PartyCommand::Basic(Basic::Leave)) => {
-                        party.change(|room, now| room.leave(&user.account.id, now));
+                        party.change(|room, now| room.leave(&me.id, seat.connection, now));
                         return send(&mut sender, &json(&PartyMessage::Ended)).await;
                     }
                     Ok(command) => run(&state, &seat, &user, command).await,
@@ -452,7 +538,7 @@ async fn take_part(socket: WebSocket, state: AppState, id: String) -> Result<(),
                 }
                 // Signed out or disabled meanwhile
                 if let Ok(false) = session::is_active(&state.db, &user.session_id).await {
-                    party.change(|room, now| room.leave(&user.account.id, now));
+                    party.change(|room, now| room.leave(&me.id, seat.connection, now));
                     return send(&mut sender, &json(&PartyMessage::Unauthorized)).await;
                 }
                 send_message(&mut sender, Message::Ping(Default::default())).await?;
@@ -503,11 +589,21 @@ async fn run(
             } => {
                 let songs = find_songs(state, &recording_ids).await?;
                 party.change(|room, now| {
-                    if !room.may_control(id) {
+                    if !room.may_control(id) && (next || !room.may_add(id)) {
                         return Err(ApiError::Forbidden);
                     }
                     check_size(room.items.len() + songs.len())?;
                     room.enqueue(songs, next, now);
+                    Ok(())
+                })?;
+            }
+            Basic::Invite { user_ids } => {
+                let people = find_people(state, &user_ids).await?;
+                party.change(|room, _| {
+                    if room.host.id != *id {
+                        return Err(ApiError::Forbidden);
+                    }
+                    room.invite(people);
                     Ok(())
                 })?;
             }
