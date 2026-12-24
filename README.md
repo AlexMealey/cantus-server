@@ -73,8 +73,23 @@ web address in the settings. The services receive that address, the server's IP
 address, and the titles and artists that people look up. Replies are cached for
 a day, and MusicBrainz gets at most one request per second.
 
-Back up the whole data directory. The files in `music/` have no readable names
-without the database.
+## Backups
+
+Every night after 3:00 UTC the server copies its database to `backups/` in the
+data directory and keeps the last 14 copies. It also makes one before an update
+changes the tables. These are the only copies safe to take of a running server:
+do not copy `cantus.db` itself.
+
+```sh
+cantus-server backup          # another copy, any time
+cantus-server restore         # list the copies
+cantus-server restore <name>  # go back to one, with the server stopped
+```
+
+Music and covers are not in these copies. Copy `backups/`, `images/` and
+`music/` to another machine; the files have no readable names without the
+database. Deleted music stays on disk longer than the nightly copies do, unless
+someone chooses "Free space" in the history.
 
 ## Playlists
 
@@ -96,16 +111,5 @@ minutes.
 
 ## Deployment
 
-Needs Docker with Compose, a domain that points to the machine, and ports 80
-and 443 open. Caddy obtains the TLS certificate.
-
-```sh
-cd deploy
-cp .env.example .env         # then edit it
-docker compose up -d --build
-docker compose logs server   # shows the setup token
-```
-
-If the VPS has too little memory to compile, build the image elsewhere and
-copy it with `docker save cantus-server | ssh <host> docker load`, then run
-`docker compose up -d --no-build`.
+[deploy/README.md](deploy/README.md) describes the whole way: a VPS with Docker,
+the web app, backups, restoring and updates.

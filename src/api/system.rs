@@ -6,7 +6,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::AppState;
-use crate::error::{ApiError, ErrorBody};
+use crate::{
+    auth::{DAY, now, session::CurrentUser},
+    error::{ApiError, ErrorBody},
+};
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct Health {
@@ -73,4 +76,51 @@ pub async fn get_server(State(state): State<AppState>) -> Result<Json<ServerInfo
         server.setup_required = !super::has_users(&mut db).await?;
     }
     Ok(Json(server))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct LastBackup {
+    /// Unix time in seconds
+    created_at: i64,
+    /// Bytes
+    size: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BackupStatus {
+    /// Missing until the first night after setup
+    last: Option<LastBackup>,
+    /// The last one is older than it should be; the server's log says why.
+    overdue: bool,
+}
+
+/// See when the database was last backed up
+#[utoipa::path(
+    get,
+    path = "/settings/backup",
+    operation_id = "getBackupStatus",
+    tag = "system",
+    security(("bearer" = [])),
+    responses(
+        (status = 200, body = BackupStatus, description = "The last nightly backup"),
+        (status = 403, body = ErrorBody, description = "Only for administrators"),
+    )
+)]
+pub async fn get_backup(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> Result<Json<BackupStatus>, ApiError> {
+    user.require_admin()?;
+    let last = state
+        .backups
+        .latest_nightly()
+        .map_err(|error| ApiError::internal("cannot read the backup folder", error))?;
+    let overdue = |created_at| now() - created_at > 2 * DAY;
+    Ok(Json(BackupStatus {
+        overdue: last.as_ref().is_some_and(|last| overdue(last.created_at)),
+        last: last.map(|last| LastBackup {
+            created_at: last.created_at,
+            size: last.size,
+        }),
+    }))
 }

@@ -1,7 +1,7 @@
 use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::Context;
-use cantus_server::{api, config::Config, healthcheck, server};
+use cantus_server::{api, backup, config::Config, healthcheck, server};
 use clap::{Parser, Subcommand};
 use tokio::{
     net::TcpListener,
@@ -26,6 +26,13 @@ enum Command {
         #[arg(default_value = "openapi.json")]
         output: PathBuf,
     },
+    /// Copy the database into the backup folder. The server can keep running
+    Backup,
+    /// Go back to a backup. Stop the server first
+    Restore {
+        /// Name in the backup folder, or a path. Lists the backups if left out
+        backup: Option<String>,
+    },
     /// Exit successfully if the server on this machine is healthy
     Healthcheck,
 }
@@ -33,10 +40,52 @@ enum Command {
 fn main() -> anyhow::Result<()> {
     match Cli::parse().command.unwrap_or(Command::Serve) {
         Command::Serve => serve(),
+        Command::Backup => back_up(),
+        Command::Restore { backup } => restore(backup),
         Command::Openapi { output } => std::fs::write(&output, api::openapi_json())
             .with_context(|| format!("cannot write {}", output.display())),
         Command::Healthcheck => healthcheck::check(Config::from_env()?.listen),
     }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn back_up() -> anyhow::Result<()> {
+    let path = backup::create(&Config::from_env()?.data_dir).await?;
+    println!("Wrote {}", path.display());
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn restore(name: Option<String>) -> anyhow::Result<()> {
+    let data_dir = Config::from_env()?.data_dir;
+    let Some(name) = name else {
+        let all = backup::Backups::new(&data_dir).list()?;
+        if all.is_empty() {
+            println!("There are no backups in {}.", data_dir.display());
+        }
+        for backup in all {
+            println!("{}  ({} KB)", backup.name, backup.size.div_ceil(1000));
+        }
+        return Ok(());
+    };
+    let restored = backup::restore(&data_dir, &name).await?;
+    println!(
+        "Restored {name}: {} accounts, {} songs. Everyone has to sign in again.",
+        restored.accounts, restored.songs
+    );
+    if let Some(previous) = restored.previous {
+        println!("The previous database is now {}.", previous.display());
+    }
+    if !restored.missing.is_empty() {
+        println!(
+            "{} music or cover files are missing. Copy them from your other backup:",
+            restored.missing.len()
+        );
+        for path in restored.missing.iter().take(20) {
+            println!("  {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]

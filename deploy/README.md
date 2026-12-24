@@ -1,0 +1,159 @@
+# Running Cantus on a VPS
+
+This sets up the server and the web app on one machine, with one domain. It was
+written for Debian 13 with 2 cores, 2 GB of memory and a large disk. Commands
+marked **PC** run on your own computer, in the folder that contains
+`cantus-server` and `cantus-web`. All others run on the VPS as root.
+
+Replace `music.example` with your domain and `VPS` with the machine's address.
+
+## 1. Domain
+
+Create an `A` record for your domain with the VPS's IPv4 address, and an `AAAA`
+record if it has an IPv6 address. Do not use a CDN proxy for it (at Cloudflare,
+choose "DNS only"): proxies limit the size of uploads and may not allow
+streaming music.
+
+## 2. The machine
+
+Log in with an SSH key, not a password. Then install updates, a firewall, and
+[Docker](https://docs.docker.com/engine/install/debian/) from Docker's own
+packages:
+
+```sh
+apt update && apt full-upgrade -y
+apt install -y ufw unattended-upgrades rsync curl ca-certificates
+ufw allow OpenSSH
+ufw allow 80/tcp
+ufw allow 443
+ufw enable
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+echo "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+apt update && apt install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+```
+
+If SSH listens on another port, allow that port instead of `OpenSSH`. Some
+providers have a second firewall in their control panel. It needs ports 80 and
+443 (TCP), and 443 (UDP) for HTTP/3.
+
+If the large disk is separate, mount it at `/srv` now, and make sure it is in
+`/etc/fstab`. Then create the folders:
+
+```sh
+mkdir -p /srv/cantus /srv/cantus-web /opt/cantus
+chown 10001:10001 /srv/cantus
+```
+
+## 3. Copy Cantus to it
+
+Compiling needs more memory than a small VPS has, so build on your PC. The image
+only runs on the same kind of processor. For an ARM VPS, add
+`--platform linux/arm64` to the first command.
+
+**PC:**
+
+```sh
+docker build -t cantus-server cantus-server
+docker save cantus-server | gzip | ssh root@VPS docker load
+rsync -av cantus-server/deploy/ root@VPS:/opt/cantus/ --exclude .env
+(cd cantus-web && pnpm install && pnpm build)
+rsync -av --delete cantus-web/build/ root@VPS:/srv/cantus-web/
+```
+
+`--delete` removes older versions of the web app from `/srv/cantus-web`. Keep
+nothing else in that folder.
+
+## 4. Start it
+
+```sh
+cd /opt/cantus
+cp .env.example .env
+nano .env                                # set the domain and name
+docker compose up -d --no-build
+docker compose logs server               # shows the setup token
+```
+
+Open `https://music.example`, enter the setup token and create your account.
+Invite others under People. Phones and computers can install the app from the
+browser's menu.
+
+If the page does not open, look at `docker compose logs caddy`. Usually the
+domain does not point to the VPS yet, or a firewall blocks port 80 or 443.
+
+Restarting the machine starts Cantus again.
+
+## 5. Backups
+
+Every night the server copies its database to `/srv/cantus/backups` and keeps
+the last 14 copies. An administrator sees the last one in the app's settings.
+These copies help against mistakes, but not against losing the disk. **Copy
+everything to another place regularly.** The music is only useful together with
+the database.
+
+**PC:**
+
+```sh
+rsync -av --exclude '/cantus.*' --exclude /uploads root@VPS:/srv/cantus/ cantus-backup/
+```
+
+This copies the nightly databases first and then all covers and music, so every
+database finds its files. After the first time it only copies what is new. It
+never deletes anything on your PC. The backup contains password hashes and all
+of the music, so keep it private.
+
+To make a copy of the database at any time:
+
+```sh
+docker compose exec server cantus-server backup
+```
+
+## 6. Going back to a backup
+
+```sh
+cd /opt/cantus
+docker compose stop server
+docker compose run --rm server restore              # lists the backups
+docker compose run --rm server restore cantus-2026-01-10.db
+docker compose up -d --no-build
+```
+
+Restoring checks the backup first and keeps the database it replaces, as
+`before-restore-….db` in the same folder. Delete that one yourself when you no
+longer need it. Everyone has to sign in again, and invite links that were still
+open stop working. Albums added after the backup are gone from the library.
+
+**On a new machine**, follow steps 1 to 3 and create `.env`. Then copy the backup
+there from your **PC**:
+
+```sh
+rsync -av cantus-backup/ root@VPS:/srv/cantus/
+```
+
+On the VPS, run `chown -R 10001:10001 /srv/cantus`, then restore the newest
+database as above. It reports any music that is missing. Practise this once
+before you need it.
+
+## 7. Updating
+
+First keep the old version within reach:
+
+```sh
+docker tag cantus-server cantus-server:previous
+```
+
+Then repeat step 3 and run `docker compose up -d --no-build` in `/opt/cantus`.
+If an update changes the database, the server first saves it as
+`before-update-….db`. To return to the old version, restore that file as
+described above, but before starting again run
+`docker tag cantus-server:previous cantus-server`.
+
+Caddy updates separately: `docker compose pull caddy`, then
+`docker compose up -d --no-build`.
+
+## Web app on another host
+
+The web app can also be on a static host such as Cloudflare Pages. Give the
+server its own domain, for example `api.music.example`, leave `CANTUS_WEB_PATH`
+empty and set `CANTUS_CORS_ORIGINS` to the web app's address. People then enter
+the server's address once, or use an invite link, which contains it.

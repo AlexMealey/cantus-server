@@ -213,6 +213,13 @@ impl CurrentUser {
         }
     }
 
+    pub fn require_admin(&self) -> Result<(), ApiError> {
+        match self.account.role {
+            Role::Admin => Ok(()),
+            _ => Err(ApiError::Forbidden),
+        }
+    }
+
     /// People can edit what they added themselves, while they may upload.
     pub fn may_edit(&self, owner: &str) -> bool {
         let own = owner == self.account.id && self.require(Permission::Upload).is_ok();

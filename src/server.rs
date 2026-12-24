@@ -19,6 +19,7 @@ use tower_http::{
 use crate::{
     api::{self, AppState, ServerInfo, uploads},
     auth::token,
+    backup::{self, Backups},
     config::Config,
     db,
     error::ApiError,
@@ -54,6 +55,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
         },
         library: Arc::new(Library::open(&config.data_dir, config.min_free, &db).await?),
         lookup: Arc::new(Lookup::new(&config.services)?),
+        backups: Arc::new(Backups::new(&config.data_dir)),
         limiter: Default::default(),
         parties: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
@@ -145,6 +147,7 @@ pub async fn run(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    let _lock = backup::lock(&config.data_dir)?;
     let app = build(&config).await?;
     tracing::info!(
         address = %listener.local_addr()?,
@@ -158,7 +161,7 @@ pub async fn run(
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
         loop {
             hourly.tick().await;
-            state.clean_up().await;
+            state.maintain().await;
         }
     });
 

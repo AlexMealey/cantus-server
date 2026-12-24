@@ -11,8 +11,10 @@ services:
       # Caddy is the only way in: the server publishes no port of its own.
       CANTUS_BEHIND_PROXY: "true"
       CANTUS_LOG: ${CANTUS_LOG:-}
+      CANTUS_WEB_DIR: ${CANTUS_WEB_PATH:+/web}
     volumes:
       - ${CANTUS_DATA_PATH:-data}:/data
+      - ${CANTUS_WEB_PATH:-web}:/web:ro
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -39,6 +41,8 @@ services:
 
 volumes:
   data:
+  # Stays empty: only used if CANTUS_WEB_PATH is not set.
+  web:
   # Holds the TLS certificates. Losing it repeatedly can hit issuance limits.
   caddy-data:
   caddy-config:

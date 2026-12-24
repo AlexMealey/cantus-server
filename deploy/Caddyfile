@@ -1,3 +1,6 @@
 {$CANTUS_DOMAIN} {
+	# Text only: Caddy leaves music and images as they are.
+	encode
+	header Strict-Transport-Security max-age=31536000
 	reverse_proxy server:8080
 }

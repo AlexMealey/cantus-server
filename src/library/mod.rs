@@ -30,6 +30,12 @@ pub fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Where a file is within the data directory.
+pub fn stored_path(dir: &Path, folder: &str, hash: &str, extension: &str) -> PathBuf {
+    let name = format!("{hash}.{extension}");
+    dir.join(folder).join(&hash[..2]).join(name)
+}
+
 pub struct Library {
     dir: PathBuf,
     /// Space that uploads must leave free.
@@ -80,8 +86,7 @@ impl Library {
 
     /// Hashes come from the server itself, never from a request.
     fn stored(&self, folder: &str, hash: &str, extension: &str) -> PathBuf {
-        let name = format!("{hash}.{extension}");
-        self.dir.join(folder).join(&hash[..2]).join(name)
+        stored_path(&self.dir, folder, hash, extension)
     }
 
     /// Whether `bytes` more can be stored, on top of `promised` ones still arriving.

@@ -2449,6 +2449,42 @@
         }
       }
     },
+    "/api/v1/settings/backup": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "See when the database was last backed up",
+        "operationId": "getBackupStatus",
+        "responses": {
+          "200": {
+            "description": "The last nightly backup",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/settings/lookup": {
       "get": {
         "tags": [
@@ -3188,6 +3224,29 @@
           }
         }
       },
+      "BackupStatus": {
+        "type": "object",
+        "required": [
+          "overdue"
+        ],
+        "properties": {
+          "last": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastBackup",
+                "description": "Missing until the first night after setup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overdue": {
+            "type": "boolean",
+            "description": "The last one is older than it should be; the server's log says why."
+          }
+        }
+      },
       "Change": {
         "type": "object",
         "required": [
@@ -3686,6 +3745,26 @@
           },
           "role": {
             "$ref": "#/components/schemas/Role"
+          }
+        }
+      },
+      "LastBackup": {
+        "type": "object",
+        "required": [
+          "created_at",
+          "size"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix time in seconds"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes",
+            "minimum": 0
           }
         }
       },

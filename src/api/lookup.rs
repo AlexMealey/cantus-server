@@ -12,10 +12,7 @@ use super::{
     library::{NewImage, ReleaseKind, save_image},
 };
 use crate::{
-    auth::{
-        permissions::{Permission, Role},
-        session::CurrentUser,
-    },
+    auth::{permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
     lookup::PATIENCE,
 };
@@ -62,13 +59,6 @@ pub async fn lookup_status(State(state): State<AppState>, _: CurrentUser) -> Rep
     Ok(Json(LookupStatus { enabled }))
 }
 
-fn require_admin(user: &CurrentUser) -> Result<(), ApiError> {
-    match user.account.role {
-        Role::Admin => Ok(()),
-        _ => Err(ApiError::Forbidden),
-    }
-}
-
 /// Get the settings for online lookups
 #[utoipa::path(
     get, path = "/settings/lookup", operation_id = "getLookupSettings", tag = "lookup",
@@ -82,7 +72,7 @@ pub async fn get_settings(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Reply<LookupSettings> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let contact = saved_contact(&state).await?;
     Ok(Json(LookupSettings { contact }))
 }
@@ -102,7 +92,7 @@ pub async fn set_settings(
     user: CurrentUser,
     Body(input): Body<LookupSettings>,
 ) -> Reply<LookupSettings> {
-    require_admin(&user)?;
+    user.require_admin()?;
     let contact = input.contact.as_deref().map(str::trim).unwrap_or_default();
     if contact.is_empty() {
         sqlx::query("DELETE FROM settings WHERE key = ?")

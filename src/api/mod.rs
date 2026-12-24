@@ -28,6 +28,7 @@ pub struct AppState {
     pub server: system::ServerInfo,
     pub library: Arc<Library>,
     pub lookup: Arc<Lookup>,
+    pub backups: Arc<Backups>,
     pub limiter: Arc<Limiter>,
     pub parties: Arc<Parties>,
     /// Lets the first administrator be created. `None` once accounts exist.
@@ -39,10 +40,22 @@ pub struct AppState {
 pub use party::Parties;
 pub use system::ServerInfo;
 
-use crate::{auth::limiter::Limiter, library::Library, lookup::Lookup};
+use crate::{
+    auth::{limiter::Limiter, now},
+    backup::Backups,
+    library::Library,
+    lookup::Lookup,
+};
 
 impl AppState {
     /// Problems are logged; the hourly run tries again.
+    pub async fn maintain(&self) {
+        if let Err(error) = self.backups.nightly(&self.db, now()).await {
+            tracing::error!(error = format!("{error:#}"), "cannot back up the database");
+        }
+        self.clean_up().await;
+    }
+
     pub async fn clean_up(&self) {
         if let Err(error) = self.library.clean_up(&self.db).await {
             tracing::error!(%error, "clean-up failed");
@@ -82,6 +95,7 @@ pub fn router() -> OpenApiRouter<AppState> {
     let v1 = OpenApiRouter::new()
         .routes(routes!(system::get_health))
         .routes(routes!(system::get_server))
+        .routes(routes!(system::get_backup))
         .routes(routes!(auth::set_up))
         .routes(routes!(auth::login))
         .routes(routes!(auth::refresh))
