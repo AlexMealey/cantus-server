@@ -1348,6 +1348,106 @@
         }
       }
     },
+    "/api/v1/parties": {
+      "get": {
+        "tags": [
+          "parties"
+        ],
+        "summary": "List running parties",
+        "description": "Everyone with an account can join them.",
+        "operationId": "listParties",
+        "responses": {
+          "200": {
+            "description": "Those with listeners",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PartySummary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "parties"
+        ],
+        "summary": "Start a party",
+        "description": "Connect to it afterwards, to join it as its host. It ends ten minutes after\nthe last person has left.",
+        "operationId": "createParty",
+        "responses": {
+          "200": {
+            "description": "Started, without songs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewParty"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not permitted, or too many parties",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/parties/{id}/socket": {
+      "get": {
+        "tags": [
+          "parties"
+        ],
+        "summary": "Take part in a party, over a WebSocket",
+        "description": "Send `PartyCommand` and receive `PartyMessage`, both as JSON text. The\nfirst message must be `hello`, because browsers cannot send headers here.",
+        "operationId": "joinParty",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Connected. If the party is over, `ended` follows"
+          },
+          "422": {
+            "description": "Not a WebSocket request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/people": {
       "get": {
         "tags": [
@@ -3814,6 +3914,17 @@
           }
         }
       },
+      "NewParty": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "NewPlaylist": {
         "type": "object",
         "required": [
@@ -3900,6 +4011,701 @@
           "upload_id": {
             "type": "string",
             "description": "A finished upload of yours"
+          }
+        }
+      },
+      "PartyBasicCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "`token` is an access token.",
+            "required": [
+              "token",
+              "type"
+            ],
+            "properties": {
+              "token": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "hello"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Answered with `pong`, to compare clocks. `sent` can be any number.",
+            "required": [
+              "sent",
+              "type"
+            ],
+            "properties": {
+              "sent": {
+                "type": "number",
+                "format": "double"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ping"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The song of this turn has loaded.",
+            "required": [
+              "turn",
+              "type"
+            ],
+            "properties": {
+              "turn": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ready"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Replaces the queue. Needs control, like the next one.",
+            "required": [
+              "recording_ids",
+              "type"
+            ],
+            "properties": {
+              "index": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "position_ms": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "recording_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "play"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Adds songs after the current one, or at the end.",
+            "required": [
+              "recording_ids",
+              "next",
+              "type"
+            ],
+            "properties": {
+              "next": {
+                "type": "boolean"
+              },
+              "recording_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "enqueue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Leaves with all of this person's devices. Just closing the connection\nallows coming back within 30 seconds unnoticed.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "leave"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "PartyCommand": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/PartyBasicCommand"
+          },
+          {
+            "$ref": "#/components/schemas/PartyControl"
+          },
+          {
+            "$ref": "#/components/schemas/PartyHostControl"
+          }
+        ],
+        "description": "What a device sends. The first message must be `hello`."
+      },
+      "PartyControl": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "resume"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pause"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "entry",
+              "type"
+            ],
+            "properties": {
+              "entry": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "jump"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Next or previous song. Ignored unless `entry` is still the current one,\nso that two people pressing at once do not skip two songs.",
+            "required": [
+              "entry",
+              "back",
+              "type"
+            ],
+            "properties": {
+              "back": {
+                "type": "boolean"
+              },
+              "entry": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "skip"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "entry",
+              "position_ms",
+              "type"
+            ],
+            "properties": {
+              "entry": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "position_ms": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "seek"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "entry",
+              "to",
+              "type"
+            ],
+            "properties": {
+              "entry": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "move"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "entries",
+              "type"
+            ],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "remove"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "on",
+              "type"
+            ],
+            "properties": {
+              "on": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "shuffle"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "mode",
+              "type"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/PartyLoop"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "loop"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Something that only people in control may do. `entry` identifies a place in\nthe queue, because the same song can be queued twice."
+      },
+      "PartyHostControl": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "user_id",
+              "allowed",
+              "type"
+            ],
+            "properties": {
+              "allowed": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "allow"
+                ]
+              },
+              "user_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "allowed",
+              "type"
+            ],
+            "properties": {
+              "allowed": {
+                "type": "boolean"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "allow_everyone"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "user_id",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "make_host"
+                ]
+              },
+              "user_id": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "end"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Something that only the host may do."
+      },
+      "PartyLoop": {
+        "type": "string",
+        "enum": [
+          "off",
+          "all",
+          "one"
+        ]
+      },
+      "PartyMember": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PartyPerson"
+          },
+          {
+            "type": "object",
+            "required": [
+              "can_control",
+              "connected"
+            ],
+            "properties": {
+              "can_control": {
+                "type": "boolean"
+              },
+              "connected": {
+                "type": "boolean",
+                "description": "False while the connection is lost"
+              }
+            }
+          }
+        ]
+      },
+      "PartyMessage": {
+        "oneOf": [
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PartyState"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "state"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "object",
+            "description": "Sent before the first state that belongs to it",
+            "required": [
+              "entries",
+              "type"
+            ],
+            "properties": {
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "song"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "integer",
+                      "format": "int32",
+                      "minimum": 0
+                    },
+                    "song": {
+                      "$ref": "#/components/schemas/Song"
+                    }
+                  }
+                }
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "queue"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "`time_ms` is the clock that `since_ms` refers to.",
+            "required": [
+              "sent",
+              "time_ms",
+              "type"
+            ],
+            "properties": {
+              "sent": {
+                "type": "number",
+                "format": "double"
+              },
+              "time_ms": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "pong"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A command was not carried out.",
+            "required": [
+              "message",
+              "type"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "refused"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The access token has expired or is wrong.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "unauthorized"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The party is over, or this person has left it.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "ended"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "What a device receives."
+      },
+      "PartyPerson": {
+        "type": "object",
+        "required": [
+          "id",
+          "username"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "PartyState": {
+        "type": "object",
+        "description": "Everything but the queue. While `playing` and not `waiting`, the song was\nat `position_ms` at the time `since_ms`, which can be slightly ahead.",
+        "required": [
+          "host",
+          "members",
+          "everyone_controls",
+          "playing",
+          "waiting",
+          "position_ms",
+          "since_ms",
+          "turn",
+          "shuffle",
+          "loop"
+        ],
+        "properties": {
+          "entry": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The current place in the queue",
+            "minimum": 0
+          },
+          "everyone_controls": {
+            "type": "boolean"
+          },
+          "host": {
+            "$ref": "#/components/schemas/PartyPerson"
+          },
+          "loop": {
+            "$ref": "#/components/schemas/PartyLoop"
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartyMember"
+            }
+          },
+          "playing": {
+            "type": "boolean"
+          },
+          "position_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shuffle": {
+            "type": "boolean"
+          },
+          "since_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "turn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Changes with every new start or jump",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "boolean",
+            "description": "About to start, once everyone has loaded the song and sent `ready`"
+          }
+        }
+      },
+      "PartySummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "host",
+          "listeners"
+        ],
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/PartyPerson"
+          },
+          "id": {
+            "type": "string"
+          },
+          "listeners": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "song": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Song",
+                "description": "The current song"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

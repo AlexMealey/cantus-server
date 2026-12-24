@@ -3,7 +3,7 @@ use axum::{
     http::{header, request::Parts},
 };
 use serde::Serialize;
-use sqlx::{SqliteConnection, types::Json};
+use sqlx::{SqliteConnection, SqlitePool, types::Json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -220,10 +220,37 @@ impl CurrentUser {
     }
 }
 
+/// Whether a device is still signed in.
+pub async fn is_active(db: &SqlitePool, session_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions JOIN users ON users.id = user_id
+         WHERE sessions.id = ? AND expires_at > ? AND NOT disabled)",
+    )
+    .bind(session_id)
+    .bind(now())
+    .fetch_one(db)
+    .await
+}
+
 impl FromRequestParts<AppState> for CurrentUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim())
+            .ok_or(ApiError::Unauthorized)?;
+        Self::from_token(state, token).await
+    }
+}
+
+impl CurrentUser {
+    /// Finds out whose access token this is.
+    pub async fn from_token(state: &AppState, token: &str) -> Result<Self, ApiError> {
         #[derive(sqlx::FromRow)]
         struct Found {
             session_id: String,
@@ -232,14 +259,7 @@ impl FromRequestParts<AppState> for CurrentUser {
             user: UserRow,
         }
 
-        let access = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map(|(_, token)| token::hash(token.trim()))
-            .ok_or(ApiError::Unauthorized)?;
+        let access = token::hash(token);
         let found: Found = sqlx::query_as(
             "SELECT sessions.id AS session_id, sessions.confirmed, users.*
              FROM sessions JOIN users ON users.id = sessions.user_id

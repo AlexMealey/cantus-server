@@ -82,6 +82,18 @@ A playlist belongs to one person, who can share it with others for listening or
 for editing its songs. Nobody else can see it, not even administrators. To make
 sharing possible, everyone with an account can see the usernames of the others.
 
+## Listening parties
+
+Everyone with an account can join a running party; starting one needs the
+`create_party` permission. The host decides who else may choose the music. The
+server only holds the queue, the position and who is there. Each device plays
+the song itself and follows the server's clock over a WebSocket
+(`/api/v1/parties/{id}/socket`). The messages are `PartyCommand` and
+`PartyMessage` in `openapi.json`.
+
+Parties live in memory, so a restart ends them. An empty one ends after ten
+minutes.
+
 ## Deployment
 
 Needs Docker with Compose, a domain that points to the machine, and ports 80

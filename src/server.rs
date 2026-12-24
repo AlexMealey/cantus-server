@@ -55,6 +55,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
         library: Arc::new(Library::open(&config.data_dir, config.min_free, &db).await?),
         lookup: Arc::new(Lookup::new(&config.services)?),
         limiter: Default::default(),
+        parties: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
         behind_proxy: config.behind_proxy,
         db: db.clone(),

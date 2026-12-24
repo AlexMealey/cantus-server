@@ -24,7 +24,7 @@ use crate::{
     library::{hex, history, search},
 };
 
-#[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
+#[derive(Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct AudioInfo {
     /// Use at `/media/audio/{id}`. A file never changes, so it can be cached.
     id: String,
@@ -32,7 +32,7 @@ pub struct AudioInfo {
     format: String,
     /// Bytes
     size: i64,
-    duration_ms: i64,
+    pub(super) duration_ms: i64,
     /// Kilobits per second
     bitrate: i64,
     sample_rate: i64,
@@ -40,7 +40,7 @@ pub struct AudioInfo {
     bit_depth: Option<i64>,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct ArtistRef {
     id: String,
     name: String,

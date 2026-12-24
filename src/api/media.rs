@@ -13,7 +13,10 @@ use utoipa::{IntoParams, ToSchema};
 
 use super::{AppState, extract::Query};
 use crate::{
-    auth::{now, session::CurrentUser},
+    auth::{
+        now,
+        session::{self, CurrentUser},
+    },
     error::{ApiError, ErrorBody},
     library::token,
 };
@@ -47,15 +50,12 @@ pub struct Access {
 
 async fn authorize(state: &AppState, access: &Access) -> Result<(), ApiError> {
     let session = token::verify(&state.library.secret, &access.token, now());
-    let found: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM sessions JOIN users ON users.id = user_id
-         WHERE sessions.id = ? AND expires_at > ? AND NOT disabled",
-    )
-    .bind(session.ok_or(ApiError::Unauthorized)?)
-    .bind(now())
-    .fetch_optional(&state.db)
-    .await?;
-    found.map(|_| ()).ok_or(ApiError::Unauthorized)
+    let session = session.ok_or(ApiError::Unauthorized)?;
+    if session::is_active(&state.db, session).await? {
+        Ok(())
+    } else {
+        Err(ApiError::Unauthorized)
+    }
 }
 
 async fn serve(path: PathBuf, mime: &'static str, request: Request) -> Result<Response, ApiError> {

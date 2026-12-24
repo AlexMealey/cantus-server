@@ -6,6 +6,7 @@ mod extract;
 mod library;
 mod lookup;
 mod media;
+mod party;
 mod playlists;
 mod songs;
 mod system;
@@ -28,12 +29,14 @@ pub struct AppState {
     pub library: Arc<Library>,
     pub lookup: Arc<Lookup>,
     pub limiter: Arc<Limiter>,
+    pub parties: Arc<Parties>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
     /// Whether to believe the proxy's `X-Forwarded-For` header.
     pub behind_proxy: bool,
 }
 
+pub use party::Parties;
 pub use system::ServerInfo;
 
 use crate::{auth::limiter::Limiter, library::Library, lookup::Lookup};
@@ -48,7 +51,11 @@ impl AppState {
 }
 
 #[derive(OpenApi)]
-#[openapi(info(title = "Cantus API", license(name = "Private")), modifiers(&BearerAuth))]
+#[openapi(
+    info(title = "Cantus API", license(name = "Private")),
+    modifiers(&BearerAuth),
+    components(schemas(party::PartyCommand, party::PartyMessage))
+)]
 struct ApiDoc;
 
 struct BearerAuth;
@@ -140,6 +147,8 @@ pub fn router() -> OpenApiRouter<AppState> {
             playlists::share_playlist,
             playlists::unshare_playlist
         ))
+        .routes(routes!(party::list_parties, party::create_party))
+        .routes(routes!(party::join_party))
         .routes(routes!(media::media_token))
         .routes(routes!(media::audio))
         .routes(routes!(media::image));

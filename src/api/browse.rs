@@ -17,7 +17,7 @@ use crate::{
     library::search,
 };
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct SongAlbum {
     id: String,
     title: String,
@@ -25,9 +25,9 @@ pub struct SongAlbum {
 }
 
 /// A song outside the context of one album.
-#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[derive(Clone, Serialize, ToSchema, sqlx::FromRow)]
 pub struct Song {
-    recording_id: String,
+    pub(super) recording_id: String,
     title: String,
     #[schema(value_type = Vec<ArtistRef>)]
     artists: Artists,
@@ -35,7 +35,7 @@ pub struct Song {
     #[schema(value_type = SongAlbum)]
     album: SqlJson<SongAlbum>,
     #[schema(value_type = AudioInfo)]
-    audio: SqlJson<AudioInfo>,
+    pub(super) audio: SqlJson<AudioInfo>,
 }
 
 /// The columns of `Song`, for a query on `recordings`.
