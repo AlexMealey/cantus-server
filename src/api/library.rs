@@ -1,0 +1,538 @@
+use std::{collections::HashSet, path::Path as FilePath};
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{SqliteConnection, types::Json as SqlJson};
+use tokio::fs;
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::{
+    AppState,
+    extract::{Body, Query, RawImage},
+};
+use crate::{
+    auth::{now, permissions::Permission, session::CurrentUser},
+    error::{ApiError, ErrorBody},
+    library::hex,
+};
+
+#[derive(Serialize, Deserialize, ToSchema, sqlx::FromRow)]
+pub struct AudioInfo {
+    /// Use at `/media/audio/{id}`. A file never changes, so it can be cached.
+    id: String,
+    /// `flac`, `mp3` or `m4a`
+    format: String,
+    /// Bytes
+    size: i64,
+    duration_ms: i64,
+    /// Kilobits per second
+    bitrate: i64,
+    sample_rate: i64,
+    channels: i64,
+    bit_depth: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct ArtistRef {
+    id: String,
+    name: String,
+}
+
+type Artists = SqlJson<Vec<ArtistRef>>;
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct Existing {
+    recording_id: String,
+    title: String,
+    #[schema(value_type = Vec<ArtistRef>)]
+    artists: Artists,
+    /// Titles of the albums it is on
+    #[schema(value_type = Vec<String>)]
+    releases: SqlJson<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum ReleaseKind {
+    Album,
+    Ep,
+    Single,
+    Compilation,
+}
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct Release {
+    id: String,
+    title: String,
+    kind: ReleaseKind,
+    year: Option<i64>,
+    #[schema(value_type = Vec<ArtistRef>)]
+    artists: Artists,
+    /// Use at `/media/images/{id}`
+    cover_id: Option<String>,
+    track_count: i64,
+    duration_ms: i64,
+    /// Account ID
+    added_by: String,
+    /// Unix time in seconds
+    created_at: i64,
+}
+
+/// The columns of `Release`, for a query on `releases`.
+const RELEASE: &str = "SELECT releases.*,
+    (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
+        (SELECT artists.id, artists.name FROM release_credits
+         JOIN artists ON artists.id = artist_id
+         WHERE release_id = releases.id ORDER BY position)) AS artists,
+    (SELECT count(*) FROM release_tracks WHERE release_id = releases.id) AS track_count,
+    (SELECT coalesce(sum(duration_ms), 0) FROM release_tracks
+        JOIN recordings ON recordings.id = recording_id
+        JOIN audio_files ON audio_files.id = audio_file_id
+        WHERE release_id = releases.id) AS duration_ms
+    FROM releases";
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub struct Track {
+    id: String,
+    /// The song itself, which can be on several albums
+    recording_id: String,
+    disc: i64,
+    number: i64,
+    title: String,
+    #[schema(value_type = Vec<ArtistRef>)]
+    artists: Artists,
+    #[schema(value_type = AudioInfo)]
+    audio: SqlJson<AudioInfo>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ReleaseDetails {
+    release: Release,
+    /// In playing order
+    tracks: Vec<Track>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ReleasePage {
+    items: Vec<Release>,
+    total: i64,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct Paging {
+    /// 1 to 200, 100 if left out
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+pub async fn find_existing(
+    db: &mut SqliteConnection,
+    audio_file_id: &str,
+) -> sqlx::Result<Option<Existing>> {
+    sqlx::query_as(
+        "SELECT recordings.id AS recording_id, title,
+            (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
+                (SELECT artists.id, artists.name FROM recording_credits
+                 JOIN artists ON artists.id = artist_id
+                 WHERE recording_id = recordings.id ORDER BY position)) AS artists,
+            (SELECT json_group_array(title) FROM
+                (SELECT DISTINCT releases.title FROM release_tracks
+                 JOIN releases ON releases.id = release_id
+                 WHERE recording_id = recordings.id ORDER BY releases.title)) AS releases
+         FROM recordings WHERE audio_file_id = ?",
+    )
+    .bind(audio_file_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Moves a finished file into place. Both paths are in the data directory.
+pub async fn store(from: &FilePath, to: &FilePath) -> Result<(), ApiError> {
+    let failed = |error| ApiError::internal("cannot store file", error);
+    let folder = to.parent().expect("stored files are in a folder");
+    fs::create_dir_all(folder).await.map_err(failed)?;
+    fs::rename(from, to).await.map_err(failed)?;
+    // Makes the new name itself survive a power cut.
+    let folder = fs::File::open(folder).await.map_err(failed)?;
+    folder.sync_all().await.map_err(failed)
+}
+
+/// Store a cover image
+///
+/// Send JPEG, PNG or WebP of at most 2 MB; the server does not resize it.
+#[utoipa::path(
+    post, path = "/images", operation_id = "createImage", tag = "library",
+    security(("bearer" = [])),
+    request_body(content = Vec<u8>, content_type = "image/*"),
+    responses(
+        (status = 200, body = NewImage, description = "Stored; unused images are removed after a day"),
+        (status = "4XX", body = ErrorBody, description = "Not an image, too large or not allowed"),
+    )
+)]
+pub async fn create_image(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    RawImage(bytes): RawImage,
+) -> Result<Json<NewImage>, ApiError> {
+    user.require(Permission::Upload)?;
+    let format = image_format(&bytes)
+        .ok_or_else(|| ApiError::invalid("The cover must be a JPEG, PNG or WebP image."))?;
+    let id = hex(&Sha256::digest(&bytes));
+    let _files = state.library.files.lock().await;
+    let path = state.library.image_path(&id, format);
+    if !fs::try_exists(&path).await.unwrap_or(false) {
+        let failed = |error| ApiError::internal("cannot store image", error);
+        let temporary = state.library.upload_path(&format!("image-{id}"));
+        fs::write(&temporary, &bytes).await.map_err(failed)?;
+        store(&temporary, &path).await?;
+    }
+    sqlx::query(
+        "INSERT INTO images (id, format, created_at) VALUES (?, ?, ?)
+         ON CONFLICT DO UPDATE SET created_at = excluded.created_at",
+    )
+    .bind(&id)
+    .bind(format)
+    .bind(now())
+    .execute(&state.db)
+    .await?;
+    Ok(Json(NewImage { id }))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct NewImage {
+    id: String,
+}
+
+fn image_format(bytes: &Bytes) -> Option<&'static str> {
+    match bytes.get(..12)? {
+        [0xff, 0xd8, 0xff, ..] => Some("jpeg"),
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("png"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => Some("webp"),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewRelease {
+    title: String,
+    kind: ReleaseKind,
+    year: Option<i64>,
+    /// Names in order; matching artists are reused
+    artists: Vec<String>,
+    cover_id: Option<String>,
+    tracks: Vec<NewTrack>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewTrack {
+    /// A finished upload of yours
+    upload_id: String,
+    disc: i64,
+    number: i64,
+    title: String,
+    artists: Vec<String>,
+}
+
+fn text(value: &str, what: &str) -> Result<String, ApiError> {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    match value.chars().count() {
+        0 => Err(ApiError::invalid(format!("Enter {what}."))),
+        1..=300 => Ok(value),
+        _ => Err(ApiError::invalid(format!(
+            "Shorten {what} to 300 characters."
+        ))),
+    }
+}
+
+/// Finds or creates artists, dropping repeated names.
+async fn artist_ids(db: &mut SqliteConnection, names: &[String]) -> Result<Vec<String>, ApiError> {
+    if names.is_empty() || names.len() > 50 {
+        return Err(ApiError::invalid("Enter 1 to 50 artists."));
+    }
+    let mut ids = Vec::new();
+    for name in names {
+        let name = text(name, "an artist name")?;
+        let key = name.to_lowercase();
+        sqlx::query("INSERT INTO artists (id, name, key) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+            .bind(Uuid::new_v4().to_string())
+            .bind(&name)
+            .bind(&key)
+            .execute(&mut *db)
+            .await?;
+        let id: String = sqlx::query_scalar("SELECT id FROM artists WHERE key = ?")
+            .bind(&key)
+            .fetch_one(&mut *db)
+            .await?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Publish uploads as an album, EP or single
+#[utoipa::path(
+    post, path = "/releases", operation_id = "createRelease", tag = "library",
+    security(("bearer" = [])),
+    request_body = NewRelease,
+    responses(
+        (status = 200, body = ReleaseDetails, description = "Published. Songs whose audio already exists are linked, not stored again"),
+        (status = "4XX", body = ErrorBody, description = "Invalid, or not allowed"),
+    )
+)]
+pub async fn create_release(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Body(input): Body<NewRelease>,
+) -> Result<Json<ReleaseDetails>, ApiError> {
+    user.require(Permission::Upload)?;
+    let title = text(&input.title, "a title")?;
+    if input
+        .year
+        .is_some_and(|year| !(1000..=9999).contains(&year))
+    {
+        return Err(ApiError::invalid("Enter the year with four digits."));
+    }
+    if input.tracks.is_empty() || input.tracks.len() > 1000 {
+        return Err(ApiError::invalid("Add 1 to 1000 songs."));
+    }
+    let mut places = HashSet::new();
+    let mut uploads = HashSet::new();
+    for track in &input.tracks {
+        if !(1..=999).contains(&track.disc) || !(1..=9999).contains(&track.number) {
+            return Err(ApiError::invalid("Disc and track numbers start at 1."));
+        }
+        if !places.insert((track.disc, track.number)) {
+            return Err(ApiError::invalid(format!(
+                "Track {} on disc {} is used twice.",
+                track.number, track.disc
+            )));
+        }
+        if !uploads.insert(&track.upload_id) {
+            return Err(ApiError::invalid("Each upload can only be used once."));
+        }
+    }
+
+    let release_id = Uuid::new_v4().to_string();
+    let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(cover) = &input.cover_id {
+        let known: Option<i64> = sqlx::query_scalar("SELECT 1 FROM images WHERE id = ?")
+            .bind(cover)
+            .fetch_optional(&mut *db)
+            .await?;
+        known.ok_or_else(|| ApiError::invalid("Upload the cover again."))?;
+    }
+    sqlx::query(
+        "INSERT INTO releases (id, title, kind, year, cover_id, added_by) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&release_id)
+    .bind(&title)
+    .bind(input.kind)
+    .bind(input.year)
+    .bind(&input.cover_id)
+    .bind(&user.account.id)
+    .execute(&mut *db)
+    .await?;
+    for (position, artist) in artist_ids(&mut db, &input.artists)
+        .await?
+        .iter()
+        .enumerate()
+    {
+        sqlx::query("INSERT INTO release_credits VALUES (?, ?, ?)")
+            .bind(&release_id)
+            .bind(position as i64)
+            .bind(artist)
+            .execute(&mut *db)
+            .await?;
+    }
+    for track in &input.tracks {
+        add_track(&mut db, &user, &release_id, track).await?;
+    }
+    let details = load_release(&mut db, &release_id).await?;
+    db.commit().await?;
+    Ok(Json(details))
+}
+
+async fn add_track(
+    db: &mut SqliteConnection,
+    user: &CurrentUser,
+    release_id: &str,
+    track: &NewTrack,
+) -> Result<(), ApiError> {
+    let title = text(&track.title, "a title for every song")?;
+    let audio: Option<String> = sqlx::query_scalar(
+        "DELETE FROM uploads WHERE id = ? AND user_id = ? AND state = 'ready' RETURNING audio_file_id",
+    )
+    .bind(&track.upload_id)
+    .bind(&user.account.id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let audio = audio.ok_or_else(|| {
+        ApiError::invalid(format!(
+            "\"{title}\" has not finished uploading, or expired."
+        ))
+    })?;
+
+    let known: Option<(String, String)> =
+        sqlx::query_as("SELECT id, title FROM recordings WHERE audio_file_id = ?")
+            .bind(&audio)
+            .fetch_optional(&mut *db)
+            .await?;
+    let (recording_id, different_title) = match known {
+        Some((id, existing)) => (id, (existing != title).then_some(&title)),
+        None => {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO recordings (id, title, audio_file_id, added_by) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&title)
+            .bind(&audio)
+            .bind(&user.account.id)
+            .execute(&mut *db)
+            .await?;
+            for (position, artist) in artist_ids(db, &track.artists).await?.iter().enumerate() {
+                sqlx::query("INSERT INTO recording_credits VALUES (?, ?, ?)")
+                    .bind(&id)
+                    .bind(position as i64)
+                    .bind(artist)
+                    .execute(&mut *db)
+                    .await?;
+            }
+            (id, None)
+        }
+    };
+    sqlx::query(
+        "INSERT INTO release_tracks (id, release_id, disc, number, title, recording_id)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(release_id)
+    .bind(track.disc)
+    .bind(track.number)
+    .bind(different_title)
+    .bind(recording_id)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
+async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDetails, ApiError> {
+    let release = sqlx::query_as(sqlx::AssertSqlSafe(format!("{RELEASE} WHERE id = ?")))
+        .bind(id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let tracks = sqlx::query_as(
+        "SELECT release_tracks.id, recording_id, disc, number,
+            coalesce(release_tracks.title, recordings.title) AS title,
+            (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
+                (SELECT artists.id, artists.name FROM recording_credits
+                 JOIN artists ON artists.id = artist_id
+                 WHERE recording_id = recordings.id ORDER BY position)) AS artists,
+            json_object('id', audio_files.id, 'format', format, 'size', size,
+                'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
+                'channels', channels, 'bit_depth', bit_depth) AS audio
+         FROM release_tracks
+         JOIN recordings ON recordings.id = recording_id
+         JOIN audio_files ON audio_files.id = audio_file_id
+         WHERE release_id = ? ORDER BY disc, number",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?;
+    Ok(ReleaseDetails { release, tracks })
+}
+
+/// List albums, newest first
+#[utoipa::path(
+    get, path = "/releases", operation_id = "listReleases", tag = "library",
+    security(("bearer" = [])),
+    params(Paging),
+    responses((status = 200, body = ReleasePage, description = "One page of albums"))
+)]
+pub async fn list_releases(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Query(paging): Query<Paging>,
+) -> Result<Json<ReleasePage>, ApiError> {
+    let sql = format!("{RELEASE} ORDER BY created_at DESC, id LIMIT ? OFFSET ?");
+    let items = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(paging.limit.unwrap_or(100).clamp(1, 200))
+        .bind(paging.offset.unwrap_or(0).max(0))
+        .fetch_all(&state.db)
+        .await?;
+    let total = sqlx::query_scalar("SELECT count(*) FROM releases")
+        .fetch_one(&state.db)
+        .await?;
+    Ok(Json(ReleasePage { items, total }))
+}
+
+/// Get an album with its songs
+#[utoipa::path(
+    get, path = "/releases/{id}", operation_id = "getRelease", tag = "library",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    responses(
+        (status = 200, body = ReleaseDetails, description = "The album"),
+        (status = 404, body = ErrorBody, description = "No such album"),
+    )
+)]
+pub async fn get_release(
+    State(state): State<AppState>,
+    _: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<ReleaseDetails>, ApiError> {
+    let mut db = state.db.acquire().await?;
+    Ok(Json(load_release(&mut db, &id).await?))
+}
+
+/// Delete an album
+///
+/// Songs that are also on another album stay. The rest are deleted for good.
+#[utoipa::path(
+    delete, path = "/releases/{id}", operation_id = "deleteRelease", tag = "library",
+    security(("bearer" = [])),
+    params(("id" = String, Path)),
+    responses(
+        (status = 204, description = "Deleted"),
+        (status = "4XX", body = ErrorBody, description = "Not yours, or no such album"),
+    )
+)]
+pub async fn delete_release(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let owner: Option<String> = sqlx::query_scalar("SELECT added_by FROM releases WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&mut *db)
+        .await?;
+    let owner = owner.ok_or(ApiError::NotFound)?;
+    if owner != user.account.id || user.require(Permission::Upload).is_err() {
+        user.require(Permission::DeleteAny)?;
+    }
+    sqlx::query("DELETE FROM releases WHERE id = ?")
+        .bind(&id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "DELETE FROM recordings
+         WHERE NOT EXISTS (SELECT 1 FROM release_tracks WHERE recording_id = recordings.id)",
+    )
+    .execute(&mut *db)
+    .await?;
+    db.commit().await?;
+    state.clean_up().await;
+    Ok(StatusCode::NO_CONTENT)
+}

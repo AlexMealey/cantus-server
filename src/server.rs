@@ -1,4 +1,4 @@
-use std::{any::Any, future::Future, net::SocketAddr};
+use std::{any::Any, future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use axum::{
@@ -17,17 +17,19 @@ use tower_http::{
 };
 
 use crate::{
-    api::{self, AppState, ServerInfo},
+    api::{self, AppState, ServerInfo, uploads},
     auth::token,
     config::Config,
     db,
     error::ApiError,
+    library::Library,
     web::WebApp,
 };
 
 pub struct App {
     pub router: Router,
     pub db: SqlitePool,
+    pub state: AppState,
     /// Present while the server has no accounts.
     pub setup_token: Option<String>,
 }
@@ -49,6 +51,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
             version: env!("CARGO_PKG_VERSION").into(),
             setup_required,
         },
+        library: Arc::new(Library::open(&config.data_dir, config.min_free, &db).await?),
         limiter: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
         behind_proxy: config.behind_proxy,
@@ -59,8 +62,9 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
     let router = router
         .method_not_allowed_fallback(|| async { ApiError::MethodNotAllowed })
         .fallback(move |request: Request| fallback(web, request))
-        .with_state(state);
+        .with_state(state.clone());
     Ok(App {
+        state,
         router: with_middleware(router, config.cors_origins.clone()),
         db,
         setup_token,
@@ -83,7 +87,24 @@ fn with_middleware(router: Router, origins: Vec<HeaderValue>) -> Router {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE]);
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            uploads::LENGTH,
+            uploads::OFFSET,
+            uploads::METADATA,
+            uploads::RESUMABLE,
+        ])
+        .expose_headers([
+            header::LOCATION,
+            header::CONTENT_RANGE,
+            uploads::LENGTH,
+            uploads::OFFSET,
+            uploads::RESUMABLE,
+        ])
+        // Saves an extra request before most calls. Browsers cap this at 2 hours or a day.
+        .max_age(Duration::from_secs(24 * 60 * 60));
     router
         .layer(CatchPanicLayer::custom(panic_response))
         // API replies are private, and some contain tokens.
@@ -129,6 +150,15 @@ pub async fn run(
         "listening"
     );
 
+    let state = app.state;
+    let cleaning = tokio::spawn(async move {
+        let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
+        loop {
+            hourly.tick().await;
+            state.clean_up().await;
+        }
+    });
+
     let (draining_tx, draining) = oneshot::channel();
     let server = axum::serve(
         listener,
@@ -150,6 +180,7 @@ pub async fn run(
         result = server.into_future() => result.context("server failed")?,
         () = deadline => tracing::warn!("closing connections that did not finish in time"),
     }
+    cleaning.abort();
     app.db.close().await;
     tracing::info!("stopped");
     Ok(())

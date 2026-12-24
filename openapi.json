@@ -141,6 +141,58 @@
         }
       }
     },
+    "/api/v1/images": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Store a cover image",
+        "description": "Send JPEG, PNG or WebP of at most 2 MB; the server does not resize it.",
+        "operationId": "createImage",
+        "requestBody": {
+          "content": {
+            "image/*": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Stored; unused images are removed after a day",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewImage"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not an image, too large or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/invites": {
       "get": {
         "tags": [
@@ -449,6 +501,33 @@
         ]
       }
     },
+    "/api/v1/me/media-token": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Get a token for media addresses",
+        "description": "It only opens media, and stops working when this device signs out.",
+        "operationId": "getMediaToken",
+        "responses": {
+          "200": {
+            "description": "Valid for 12 to 24 hours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MediaToken"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/me/password": {
       "put": {
         "tags": [
@@ -472,6 +551,280 @@
           },
           "4XX": {
             "description": "Wrong current password or invalid new one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/media/audio/{id}": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Stream a song",
+        "description": "Supports byte ranges.",
+        "operationId": "getAudio",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "From `/me/media-token`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The whole file",
+            "content": {
+              "audio/*": {}
+            }
+          },
+          "206": {
+            "description": "The requested range",
+            "content": {
+              "audio/*": {}
+            }
+          },
+          "4XX": {
+            "description": "Invalid token or no such file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/media/images/{id}": {
+      "get": {
+        "tags": [
+          "media"
+        ],
+        "summary": "Get a cover image",
+        "operationId": "getImage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "description": "From `/me/media-token`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The image",
+            "content": {
+              "image/*": {}
+            }
+          },
+          "4XX": {
+            "description": "Invalid token or no such image",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/releases": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List albums, newest first",
+        "operationId": "listReleases",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, 100 if left out",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of albums",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleasePage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Publish uploads as an album, EP or single",
+        "operationId": "createRelease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewRelease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Published. Songs whose audio already exists are linked, not stored again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseDetails"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Invalid, or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/releases/{id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get an album with its songs",
+        "operationId": "getRelease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseDetails"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such album",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Delete an album",
+        "description": "Songs that are also on another album stay. The rest are deleted for good.",
+        "operationId": "deleteRelease",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "4XX": {
+            "description": "Not yours, or no such album",
             "content": {
               "application/json": {
                 "schema": {
@@ -548,6 +901,208 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/uploads": {
+      "post": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Start an upload",
+        "description": "Follows tus 1.0.0: send `Tus-Resumable`, `Upload-Length` and optionally\n`Upload-Metadata` with a `filename`.",
+        "operationId": "createUpload",
+        "responses": {
+          "201": {
+            "description": "`Location` holds the address for the data"
+          },
+          "4XX": {
+            "description": "Not allowed or too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "The disk is nearly full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/uploads/{id}": {
+      "get": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Get the result of an upload",
+        "operationId": "getUpload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What is known about the file",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Upload"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Expired, published or not yours",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Cancel an upload",
+        "operationId": "cancelUpload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "4XX": {
+            "description": "Not yours, or data is arriving right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "head": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Ask how much of an upload has arrived",
+        "operationId": "getUploadOffset",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "See the `Upload-Offset` header"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Send the next part of an upload",
+        "operationId": "sendUpload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/offset+octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Stored; see the `Upload-Offset` header"
+          },
+          "4XX": {
+            "description": "Wrong offset, or another connection is sending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
       }
     },
     "/api/v1/users": {
@@ -784,6 +1339,72 @@
           }
         }
       },
+      "ArtistRef": {
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "AudioInfo": {
+        "type": "object",
+        "required": [
+          "id",
+          "format",
+          "size",
+          "duration_ms",
+          "bitrate",
+          "sample_rate",
+          "channels"
+        ],
+        "properties": {
+          "bit_depth": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "bitrate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Kilobits per second"
+          },
+          "channels": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "format": {
+            "type": "string",
+            "description": "`flac`, `mp3` or `m4a`"
+          },
+          "id": {
+            "type": "string",
+            "description": "Use at `/media/audio/{id}`. A file never changes, so it can be cached."
+          },
+          "sample_rate": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes"
+          }
+        }
+      },
       "ChangePassword": {
         "type": "object",
         "required": [
@@ -879,6 +1500,36 @@
           "message": {
             "type": "string",
             "description": "Explanation for people. May change between versions."
+          }
+        }
+      },
+      "Existing": {
+        "type": "object",
+        "required": [
+          "recording_id",
+          "title",
+          "artists",
+          "releases"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArtistRef"
+            }
+          },
+          "recording_id": {
+            "type": "string"
+          },
+          "releases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Titles of the albums it is on"
+          },
+          "title": {
+            "type": "string"
           }
         }
       },
@@ -1002,6 +1653,34 @@
           }
         }
       },
+      "MediaToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix time in seconds"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "NewImage": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "NewLink": {
         "type": "object",
         "description": "A new single-use link. The token cannot be shown again.",
@@ -1021,6 +1700,82 @@
           },
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "NewRelease": {
+        "type": "object",
+        "required": [
+          "title",
+          "kind",
+          "artists",
+          "tracks"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names in order; matching artists are reused"
+          },
+          "cover_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewTrack"
+            }
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "NewTrack": {
+        "type": "object",
+        "required": [
+          "upload_id",
+          "disc",
+          "number",
+          "title",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disc": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "title": {
+            "type": "string"
+          },
+          "upload_id": {
+            "type": "string",
+            "description": "A finished upload of yours"
           }
         }
       },
@@ -1044,6 +1799,114 @@
         "properties": {
           "refresh_token": {
             "type": "string"
+          }
+        }
+      },
+      "Release": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "kind",
+          "artists",
+          "track_count",
+          "duration_ms",
+          "added_by",
+          "created_at"
+        ],
+        "properties": {
+          "added_by": {
+            "type": "string",
+            "description": "Account ID"
+          },
+          "artists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArtistRef"
+            }
+          },
+          "cover_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Use at `/media/images/{id}`"
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix time in seconds"
+          },
+          "duration_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "title": {
+            "type": "string"
+          },
+          "track_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          }
+        }
+      },
+      "ReleaseDetails": {
+        "type": "object",
+        "required": [
+          "release",
+          "tracks"
+        ],
+        "properties": {
+          "release": {
+            "$ref": "#/components/schemas/Release"
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Track"
+            },
+            "description": "In playing order"
+          }
+        }
+      },
+      "ReleaseKind": {
+        "type": "string",
+        "enum": [
+          "album",
+          "ep",
+          "single",
+          "compilation"
+        ]
+      },
+      "ReleasePage": {
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Release"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -1133,6 +1996,47 @@
           }
         }
       },
+      "Track": {
+        "type": "object",
+        "required": [
+          "id",
+          "recording_id",
+          "disc",
+          "number",
+          "title",
+          "artists",
+          "audio"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ArtistRef"
+            }
+          },
+          "audio": {
+            "$ref": "#/components/schemas/AudioInfo"
+          },
+          "disc": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "recording_id": {
+            "type": "string",
+            "description": "The song itself, which can be on several albums"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "UpdateUser": {
         "type": "object",
         "description": "Fields that are left out stay as they are.",
@@ -1181,6 +2085,70 @@
             ]
           }
         }
+      },
+      "Upload": {
+        "type": "object",
+        "required": [
+          "id",
+          "filename",
+          "size",
+          "received",
+          "state"
+        ],
+        "properties": {
+          "audio": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AudioInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "existing": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Existing",
+                "description": "The song that already has exactly this audio. Publishing links to it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filename": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "received": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UploadState"
+          }
+        }
+      },
+      "UploadState": {
+        "type": "string",
+        "enum": [
+          "receiving",
+          "ready",
+          "failed"
+        ]
       }
     },
     "securitySchemes": {

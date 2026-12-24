@@ -9,14 +9,19 @@ publish = false
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", features = ["macros"] }
+base64ct = { version = "1.8.3", features = ["alloc"] }
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
 getrandom = "0.4.4"
+hmac = "0.13.0"
+lofty = "0.26.0"
+rustix = { version = "1.1.7", features = ["fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "json"] }
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs", "trace", "catch-panic", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

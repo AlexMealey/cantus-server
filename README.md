@@ -23,10 +23,11 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | Variable | Default | Meaning |
 |---|---|---|
 | `CANTUS_LISTEN` | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | IP address and port |
-| `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, and later the music |
+| `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, music, covers and unfinished uploads |
 | `CANTUS_CORS_ORIGINS` | none | Comma-separated origins of the web app |
 | `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
+| `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
@@ -42,6 +43,19 @@ joins through invite links made in the web app under People.
 People have a role (administrator, contributor or listener) plus individual
 exceptions. Nobody can grant permissions they do not have. If someone forgets
 their password, create a reset link for them; the server sends no email.
+
+## Music
+
+Accepts FLAC, MP3 and AAC in M4A, up to 1 GiB a file. Files are never changed:
+titles, artists and covers live in the database. A song that is already there,
+even with different tags, is stored once and linked to both albums.
+
+Uploads use the [tus](https://tus.io) protocol, so they continue after an
+interruption. Unfinished ones are deleted after 7 days. Deleting an album also
+deletes its songs, unless another album uses them.
+
+Back up the whole data directory. The files in `music/` have no readable names
+without the database.
 
 ## Deployment
 

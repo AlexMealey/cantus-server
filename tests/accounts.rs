@@ -1,142 +1,9 @@
 //! Accounts, sessions, links and permissions, through the HTTP API.
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, header},
-};
-use cantus_server::{config::Config, server};
-use http_body_util::BodyExt;
+mod common;
+
+use common::{PASSWORD, Server, device};
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
-use tempfile::TempDir;
-use tower::ServiceExt;
-
-const PASSWORD: &str = "correct horse battery";
-
-struct Server {
-    router: Router,
-    db: SqlitePool,
-    setup_token: Option<String>,
-    _data: TempDir,
-}
-
-struct Device {
-    access: String,
-    refresh: String,
-    id: String,
-}
-
-impl Server {
-    async fn empty() -> Self {
-        let data = TempDir::new().unwrap();
-        let config = Config::from_lookup(|key| match key {
-            "CANTUS_DATA_DIR" => Some(data.path().to_str().unwrap().into()),
-            "CANTUS_BEHIND_PROXY" => Some("true".into()),
-            _ => None,
-        })
-        .unwrap();
-        let app = server::build(&config).await.unwrap();
-        Self {
-            router: app.router,
-            db: app.db,
-            setup_token: app.setup_token,
-            _data: data,
-        }
-    }
-
-    /// A server with the administrator "root".
-    async fn new() -> (Self, Device) {
-        let server = Self::empty().await;
-        let input = json!({"setup_token": server.setup_token, "username": "Root",
-            "password": PASSWORD, "device_name": "Test"});
-        let (status, body) = server.call("POST", "/setup", "", input).await;
-        assert_eq!(status, 200, "{body}");
-        (server, device(&body))
-    }
-
-    async fn call_from(
-        &self,
-        forwarded: &str,
-        method: &str,
-        path: &str,
-        access: &str,
-        body: Value,
-    ) -> (u16, Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(format!("/api/v1{path}"))
-            .header("x-forwarded-for", forwarded)
-            .header(header::CONTENT_TYPE, "application/json");
-        if !access.is_empty() {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {access}"));
-        }
-        let request = request.body(Body::from(body.to_string())).unwrap();
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let status = response.status().as_u16();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
-
-    async fn call(&self, method: &str, path: &str, access: &str, body: Value) -> (u16, Value) {
-        self.call_from("192.0.2.1", method, path, access, body)
-            .await
-    }
-
-    /// Asserts a failure and its code.
-    async fn fails(&self, method: &str, path: &str, access: &str, body: Value, code: &str) {
-        let (status, reply) = self.call(method, path, access, body).await;
-        assert!(status >= 400, "{method} {path} should fail: {reply}");
-        assert_eq!(reply["error"]["code"], code, "{method} {path}: {reply}");
-    }
-
-    async fn login(&self, username: &str, password: &str) -> (u16, Value) {
-        let input = json!({"username": username, "password": password, "device_name": "Phone"});
-        self.call("POST", "/auth/login", "", input).await
-    }
-
-    async fn join(&self, manager: &Device, username: &str, role: &str) -> Device {
-        let invite = json!({"role": role, "expires_in_days": 7});
-        let (status, link) = self.call("POST", "/invites", &manager.access, invite).await;
-        assert_eq!(status, 200, "{link}");
-        let (status, body) = self.accept(&link, username).await;
-        assert_eq!(status, 200, "{body}");
-        device(&body)
-    }
-
-    async fn accept(&self, link: &Value, username: &str) -> (u16, Value) {
-        let input = json!({"token": link["token"], "username": username,
-            "password": PASSWORD, "device_name": "Laptop"});
-        self.call("POST", "/links/accept", "", input).await
-    }
-
-    async fn refresh(&self, token: &str) -> (u16, Value) {
-        let input = json!({"refresh_token": token});
-        self.call("POST", "/auth/refresh", "", input).await
-    }
-
-    async fn me(&self, access: &str) -> u16 {
-        self.call("GET", "/me", access, Value::Null).await.0
-    }
-
-    async fn update(&self, actor: &Device, target: &Device, change: Value) -> (u16, Value) {
-        let path = format!("/users/{}", target.id);
-        self.call("PATCH", &path, &actor.access, change).await
-    }
-}
-
-fn device(body: &Value) -> Device {
-    let text = |value: &Value| value.as_str().unwrap().to_owned();
-    Device {
-        access: text(&body["access_token"]),
-        refresh: text(&body["refresh_token"]),
-        id: text(&body["user"]["id"]),
-    }
-}
 
 #[tokio::test]
 async fn setup_works_once_and_needs_the_token() {
@@ -234,8 +101,9 @@ async fn requests_without_a_valid_token_are_refused() {
 async fn tokens_are_not_stored_in_readable_form() {
     let (server, root) = Server::new().await;
     server.db.close().await;
-    for entry in std::fs::read_dir(server._data.path()).unwrap() {
-        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+    for name in ["cantus.db", "cantus.db-wal"] {
+        // Closing the database normally removes the second file.
+        let bytes = std::fs::read(server.data.path().join(name)).unwrap_or_default();
         for secret in [&root.access, &root.refresh, PASSWORD] {
             let found = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
             assert!(!found, "a secret is readable in the database");

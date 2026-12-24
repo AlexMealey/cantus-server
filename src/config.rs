@@ -13,6 +13,8 @@ pub struct Config {
     pub cors_origins: Vec<HeaderValue>,
     /// Built web app to serve next to the API.
     pub web_dir: Option<PathBuf>,
+    /// Bytes of disk space that uploads must leave free.
+    pub min_free: u64,
     /// Set when a reverse proxy is the only way to reach the server. Clients
     /// could otherwise forge their address.
     pub behind_proxy: bool,
@@ -61,6 +63,12 @@ impl Config {
                 .collect::<Result<_, _>>()
                 .context("CANTUS_CORS_ORIGINS is invalid")?,
             web_dir: get("CANTUS_WEB_DIR").map(PathBuf::from),
+            min_free: get("CANTUS_MIN_FREE_GB")
+                .as_deref()
+                .unwrap_or("5")
+                .parse::<u32>()
+                .map(|gigabytes| u64::from(gigabytes) * 1_000_000_000)
+                .context("CANTUS_MIN_FREE_GB must be a whole number")?,
             behind_proxy: match get("CANTUS_BEHIND_PROXY").as_deref() {
                 None | Some("false") => false,
                 Some("true") => true,

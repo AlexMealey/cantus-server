@@ -1,6 +1,9 @@
 mod auth;
 mod extract;
+mod library;
+mod media;
 mod system;
+pub mod uploads;
 mod users;
 
 use std::sync::Arc;
@@ -16,6 +19,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub struct AppState {
     pub db: SqlitePool,
     pub server: system::ServerInfo,
+    pub library: Arc<Library>,
     pub limiter: Arc<Limiter>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
@@ -25,7 +29,16 @@ pub struct AppState {
 
 pub use system::ServerInfo;
 
-use crate::auth::limiter::Limiter;
+use crate::{auth::limiter::Limiter, library::Library};
+
+impl AppState {
+    /// Problems are logged; the hourly run tries again.
+    pub async fn clean_up(&self) {
+        if let Err(error) = self.library.clean_up(&self.db).await {
+            tracing::error!(%error, "clean-up failed");
+        }
+    }
+}
 
 #[derive(OpenApi)]
 #[openapi(info(title = "Cantus API", license(name = "Private")), modifiers(&BearerAuth))]
@@ -69,7 +82,20 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(users::update_user))
         .routes(routes!(users::create_reset_link))
         .routes(routes!(users::list_invites, users::create_invite))
-        .routes(routes!(users::cancel_invite));
+        .routes(routes!(users::cancel_invite))
+        .routes(routes!(uploads::create_upload))
+        .routes(routes!(
+            uploads::get_upload,
+            uploads::upload_offset,
+            uploads::send_upload,
+            uploads::cancel_upload
+        ))
+        .routes(routes!(library::create_image))
+        .routes(routes!(library::list_releases, library::create_release))
+        .routes(routes!(library::get_release, library::delete_release))
+        .routes(routes!(media::media_token))
+        .routes(routes!(media::audio))
+        .routes(routes!(media::image));
     OpenApiRouter::with_openapi(ApiDoc::openapi()).nest("/api/v1", v1)
 }
 

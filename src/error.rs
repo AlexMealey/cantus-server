@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use axum::{
     Json,
-    extract::rejection::JsonRejection,
+    extract::rejection::{BytesRejection, JsonRejection, QueryRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -46,6 +46,14 @@ pub enum ApiError {
     AlreadySetUp,
     #[error("Too many attempts. Try again in 15 minutes.")]
     RateLimited,
+    #[error("This file is too large.")]
+    TooLarge,
+    #[error("The upload continued from the wrong place.")]
+    UploadOffset,
+    #[error("Another connection is still sending this upload.")]
+    UploadBusy,
+    #[error("The server's disk is nearly full.")]
+    DiskFull,
     #[error("The database is unavailable.")]
     DatabaseUnavailable,
     #[error("An internal error occurred.")]
@@ -75,6 +83,10 @@ impl ApiError {
             Self::UsernameTaken => (StatusCode::CONFLICT, "username_taken"),
             Self::AlreadySetUp => (StatusCode::CONFLICT, "already_set_up"),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Self::UploadOffset => (StatusCode::CONFLICT, "upload_offset"),
+            Self::UploadBusy => (StatusCode::LOCKED, "upload_busy"),
+            Self::DiskFull => (StatusCode::INSUFFICIENT_STORAGE, "disk_full"),
             Self::DatabaseUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
@@ -90,6 +102,22 @@ impl From<sqlx::Error> for ApiError {
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
         Self::invalid(rejection.body_text())
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        Self::invalid(rejection.body_text())
+    }
+}
+
+impl From<BytesRejection> for ApiError {
+    fn from(rejection: BytesRejection) -> Self {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::TooLarge
+        } else {
+            Self::invalid(rejection.body_text())
+        }
     }
 }
 
