@@ -19,6 +19,9 @@ const GRACE: i64 = 30_000;
 const EMPTY: i64 = 10 * 60_000;
 /// Further into a song than this, "previous" returns to its start.
 const RESTART_AFTER: i64 = 3_000;
+/// How far a report from the person others listen along with may be off before
+/// it counts as a jump. Smaller differences come from the way it took.
+const TOLERANCE: i64 = 750;
 pub const MAX_SONGS: usize = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
@@ -41,6 +44,9 @@ pub enum Kind {
     /// Only one device of the host plays, such as the one at a television. The
     /// others stay silent and choose the music.
     Screen,
+    /// Every device plays along with someone who is not in it and just listens
+    /// to music. Nobody else can control it.
+    Along,
 }
 
 /// Something that only people in control may do. `entry` identifies a place in
@@ -201,6 +207,8 @@ pub struct Room<S> {
     since: i64,
     turn: u64,
     empty_since: Option<i64>,
+    /// When to end because the person others listen along with is gone
+    expires: Option<i64>,
     pub ended: bool,
 }
 
@@ -241,6 +249,7 @@ impl<S> Room<S> {
             since: now,
             turn: 0,
             empty_since: Some(now),
+            expires: None,
             ended: false,
         }
     }
@@ -299,11 +308,34 @@ impl<S> Room<S> {
         self.kind == Kind::Screen
     }
 
+    pub fn is_along(&self) -> bool {
+        self.kind == Kind::Along
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    /// Whether this person is in it right now.
+    pub fn hears(&self, user: &str) -> bool {
+        let mut members = self.members.iter();
+        members.any(|member| member.person.id == user && !member.connections.is_empty())
+    }
+
+    pub fn people(&self) -> Vec<PartyPerson> {
+        let members = self.members.iter();
+        members.map(|member| member.person.clone()).collect()
+    }
+
     pub fn is_invited(&self, user: &str) -> bool {
         self.invited.contains_key(user)
     }
 
     pub fn may_join(&self, user: &str) -> bool {
+        // Nobody can follow themselves.
+        if self.is_along() {
+            return self.host.id != user;
+        }
         let open = !self.is_screen() && !self.private;
         open || self.host.id == user || self.is_invited(user) || self.welcome.contains(user)
     }
@@ -311,7 +343,7 @@ impl<S> Room<S> {
     /// Whether it should be offered to people: there is someone to listen to.
     pub fn is_running(&self) -> bool {
         let present = match self.kind {
-            Kind::Party => !self.members.is_empty(),
+            Kind::Party | Kind::Along => !self.members.is_empty(),
             Kind::Screen => self.speaker.is_some(),
         };
         present && !self.ended
@@ -390,6 +422,10 @@ impl<S> Room<S> {
         }
         if self.members.is_empty() {
             self.empty_since.get_or_insert(now);
+        }
+        // The one who leads it never was here.
+        if self.is_along() {
+            return;
         }
         if !self.is_here(&self.host.id) {
             let next = self
@@ -511,6 +547,8 @@ impl<S> Room<S> {
                 let connected = connections.clone().next().is_some();
                 connected && connections.all(|(_, turn)| ready(turn))
             }
+            // The music has started already.
+            Kind::Along => return,
             Kind::Screen => connections.any(|(id, turn)| Some(*id) == self.speaker && ready(turn)),
         };
         if self
@@ -533,6 +571,9 @@ impl<S> Room<S> {
         if self.empty_since.is_some_and(|since| now >= since + EMPTY) {
             self.ended = true;
         }
+        if self.expires.is_some_and(|at| now >= at) {
+            self.ended = true;
+        }
         // Nobody hears a screen that has gone.
         if self.lost_speaker().is_some_and(|at| now >= at) {
             self.pause(now);
@@ -553,6 +594,7 @@ impl<S> Room<S> {
         members
             .filter_map(|member| member.gone_since.map(|since| since + GRACE))
             .chain(self.empty_since.map(|since| since + EMPTY))
+            .chain(self.expires)
             .chain(self.lost_speaker())
             .chain(self.waiting)
             .chain(self.song_end())
@@ -570,7 +612,8 @@ impl<S> Room<S> {
     fn song_end(&self) -> Option<i64> {
         let entry = self
             .current()
-            .filter(|_| self.playing && self.waiting.is_none())?;
+            // Listening along, someone else's player decides what follows.
+            .filter(|_| self.playing && self.waiting.is_none() && !self.is_along())?;
         Some(self.since + entry.duration - self.position)
     }
 
@@ -629,6 +672,49 @@ impl<S> Room<S> {
         }
         let position = position.clamp(0, self.items[index].duration);
         self.start(index, position, now);
+    }
+
+    /// Follows what someone else's player does: `songs` are its current song and
+    /// those after it. `expires` is when to give up without hearing more.
+    pub fn mirror(
+        &mut self,
+        songs: Vec<(S, i64)>,
+        same: impl Fn(&S, &S) -> bool,
+        position: i64,
+        playing: bool,
+        expires: i64,
+        now: i64,
+    ) {
+        self.expires = Some(expires);
+        let expected = self.position_at(now);
+        let current = self.current().map(|entry| entry.id);
+        let before: Vec<_> = self.items.iter().map(|entry| entry.id).collect();
+        // Songs that were announced keep their entry, so that players know them again.
+        let mut old = std::mem::take(&mut self.items);
+        for (song, duration) in songs {
+            let known = old.iter().position(|entry| same(&entry.song, &song));
+            let id = match known {
+                Some(index) => old.remove(index).id,
+                None => {
+                    self.next_entry += 1;
+                    self.next_entry - 1
+                }
+            };
+            self.items.push(Entry { id, duration, song });
+        }
+        self.index = 0;
+        self.original = self.items.iter().map(|entry| entry.id).collect();
+        if self.original != before {
+            self.queue_version += 1;
+        }
+        let went_on = current == self.original.first().copied() && playing == self.playing;
+        if went_on && (position - expected).abs() <= TOLERANCE {
+            return;
+        }
+        self.position = position;
+        self.since = now;
+        self.playing = playing;
+        self.turn += 1;
     }
 
     /// Puts one entry first and mixes the others behind it.
@@ -776,6 +862,51 @@ mod tests {
 
     fn playing(room: &Room<char>) -> char {
         room.current().unwrap().song
+    }
+
+    #[test]
+    fn listening_along_mirrors_someone_who_is_not_there() {
+        let mut room = Room::new(person("ana"), 0);
+        room.kind = Kind::Along;
+        let report = |room: &mut Room<char>, songs: &str, position, playing, now| {
+            let songs = songs.chars().map(|song| (song, 10_000)).collect();
+            room.mirror(songs, |a, b| a == b, position, playing, now + 70_000, now);
+        };
+        report(&mut room, "ab", 4_000, true, 0);
+        room.join(person("ben"), 1);
+        room.tick(0);
+        // Nobody is waited for.
+        assert!(!room.state().waiting);
+        assert_eq!((playing(&room), room.position_at(1_000)), ('a', 5_000));
+        assert!(!room.may_control("ben") && !room.may_add("ben") && !room.may_join("ana"));
+        assert_eq!(room.host.id, "ana");
+
+        // A report that took a moment changes nothing, a jump does.
+        let turn = room.turn;
+        report(&mut room, "ab", 5_500, true, 2_000);
+        assert_eq!((room.turn, room.position_at(2_000)), (turn, 6_000));
+        report(&mut room, "ab", 1_000, true, 2_000);
+        assert_eq!((room.turn, room.position_at(2_000)), (turn + 1, 1_000));
+
+        // It waits at the end for what comes next, which keeps its place.
+        room.tick(15_000);
+        assert_eq!((playing(&room), room.position_at(15_000)), ('a', 10_000));
+        let next = room.items[1].id;
+        report(&mut room, "bc", 0, true, 15_000);
+        assert_eq!((playing(&room), room.items[0].id), ('b', next));
+        // The same song twice in a row starts again.
+        report(&mut room, "bb", 0, true, 25_000);
+        report(&mut room, "bb", 0, true, 35_000);
+        assert_eq!(room.position_at(35_000), 0);
+
+        report(&mut room, "bb", 3_000, false, 38_000);
+        assert_eq!((room.playing, room.position_at(50_000)), (false, 3_000));
+        // Others can come and go.
+        room.join(person("eve"), 2);
+        room.leave("ben", 1, 51_000);
+        assert_eq!((room.host.id.as_str(), room.ended), ("ana", false));
+        room.tick(38_000 + 70_000);
+        assert!(room.ended);
     }
 
     #[test]

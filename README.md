@@ -140,6 +140,13 @@ device plays. Its owner and the people they invite steer it from their own
 devices, and invited people can only add songs unless the owner allows more.
 Everyone may share their own device this way.
 
+## Friends
+
+Everyone with an account sees what the others are listening to and can listen along: their device then follows the
+friend's player from song to song. Each person can turn this off for themselves on the Friends page (`share_listening`).
+Devices report what they play to `/me/listening`. The server only keeps that in memory, until the song should be over or
+for ten minutes after a pause. See `src/api/party/friends.rs`.
+
 ## Deployment
 
 [deploy/README.md](deploy/README.md) describes the whole way: a VPS with Docker,

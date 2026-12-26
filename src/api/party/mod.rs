@@ -4,7 +4,10 @@
 //!
 //! A screen is a party of one device, such as the one at a television, that its
 //! owner and invited people steer from their own devices.
+//!
+//! `friends` is about what people play outside of parties.
 
+pub mod friends;
 mod room;
 
 use std::{
@@ -225,6 +228,8 @@ pub struct Parties {
     clock: Arc<Clock>,
     open: Mutex<HashMap<String, Arc<Party>>>,
     connections: AtomicU64,
+    /// What people play on their own, by account. Locked before `open`.
+    heard: Mutex<HashMap<String, Vec<friends::Report>>>,
 }
 
 impl Default for Parties {
@@ -233,6 +238,7 @@ impl Default for Parties {
             clock: Arc::new(Clock(Instant::now())),
             open: Default::default(),
             connections: AtomicU64::new(1),
+            heard: Default::default(),
         }
     }
 }
@@ -304,7 +310,7 @@ pub async fn list_parties(
         .iter()
         .filter_map(|(id, party)| {
             let room = party.room.lock().unwrap();
-            (room.is_running() && room.may_join(me)).then(|| PartySummary {
+            (room.is_running() && !room.is_along() && room.may_join(me)).then(|| PartySummary {
                 id: id.clone(),
                 kind: room.kind,
                 name: room.name.clone(),
@@ -366,6 +372,9 @@ pub async fn create_party(
             .map_err(|error| ApiError::invalid(format!("Not what a party needs: {error}")))?
     };
     let options = options.unwrap_or_default();
+    if options.kind == Kind::Along {
+        return Err(ApiError::invalid("Listen along with a friend instead."));
+    }
     // A screen only shares someone's own device.
     if options.kind == Kind::Party {
         user.require(Permission::CreateParty)?;

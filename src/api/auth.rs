@@ -176,6 +176,7 @@ pub async fn logout(
         .bind(&user.session_id)
         .execute(&state.db)
         .await?;
+    state.parties.sign_out(&user.account.id, &user.session_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

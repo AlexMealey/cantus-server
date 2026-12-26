@@ -537,6 +537,80 @@
         ]
       }
     },
+    "/api/v1/friends": {
+      "get": {
+        "tags": [
+          "friends"
+        ],
+        "summary": "List the others and what they listen to",
+        "operationId": "listFriends",
+        "responses": {
+          "200": {
+            "description": "In alphabetical order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Friends"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/friends/{id}/along": {
+      "post": {
+        "tags": [
+          "friends"
+        ],
+        "summary": "Listen along with someone",
+        "description": "Connect to the party in the answer. It follows what this person plays, song\nafter song, until they stop. Nobody in it can control the music.",
+        "operationId": "listenAlong",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ready to be joined",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewParty"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "They play nothing, or do not share it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/health": {
       "get": {
         "tags": [
@@ -1259,6 +1333,36 @@
         ]
       }
     },
+    "/api/v1/me/listening": {
+      "put": {
+        "tags": [
+          "friends"
+        ],
+        "summary": "Report what this device plays",
+        "description": "Send it when a song starts, pauses, goes on, jumps or stops, and every half\nminute while it plays. It is ignored if you do not share it.",
+        "operationId": "reportListening",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Listening"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Noted"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/me/media-token": {
       "get": {
         "tags": [
@@ -1316,6 +1420,36 @@
                 }
               }
             }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/me/sharing": {
+      "put": {
+        "tags": [
+          "friends"
+        ],
+        "summary": "Choose whether others see what you listen to",
+        "description": "Turning it off also ends listening along with you.",
+        "operationId": "setSharing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Sharing"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Saved"
           }
         },
         "security": [
@@ -4433,6 +4567,103 @@
           }
         }
       },
+      "Friend": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PartyPerson"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "listening": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FriendListening",
+                    "description": "Missing if they play nothing or do not share it"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "FriendListening": {
+        "type": "object",
+        "required": [
+          "song",
+          "playing"
+        ],
+        "properties": {
+          "party": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FriendParty",
+                "description": "The party they are in, or whom they listen along with. Join that instead."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "playing": {
+            "type": "boolean"
+          },
+          "song": {
+            "$ref": "#/components/schemas/Song"
+          }
+        }
+      },
+      "FriendParty": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "host"
+        ],
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/PartyPerson",
+            "description": "Who chooses the music"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/PartyKind"
+          }
+        }
+      },
+      "Friends": {
+        "type": "object",
+        "required": [
+          "sharing",
+          "friends",
+          "followers"
+        ],
+        "properties": {
+          "followers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartyPerson"
+            },
+            "description": "Those who listen along with you"
+          },
+          "friends": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Friend"
+            },
+            "description": "Everyone else with an active account"
+          },
+          "sharing": {
+            "type": "boolean",
+            "description": "Whether others see what you listen to"
+          }
+        }
+      },
       "Health": {
         "type": "object",
         "required": [
@@ -4574,6 +4805,32 @@
         "properties": {
           "token": {
             "type": "string"
+          }
+        }
+      },
+      "Listening": {
+        "type": "object",
+        "properties": {
+          "next_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lets those who listen along load it early"
+          },
+          "playing": {
+            "type": "boolean"
+          },
+          "position_ms": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "recording_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nothing if this device has stopped"
           }
         }
       },
@@ -5379,7 +5636,8 @@
         "type": "string",
         "enum": [
           "party",
-          "screen"
+          "screen",
+          "along"
         ]
       },
       "PartyLoop": {
@@ -6166,6 +6424,17 @@
           },
           "user": {
             "$ref": "#/components/schemas/Person"
+          }
+        }
+      },
+      "Sharing": {
+        "type": "object",
+        "required": [
+          "sharing"
+        ],
+        "properties": {
+          "sharing": {
+            "type": "boolean"
           }
         }
       },
