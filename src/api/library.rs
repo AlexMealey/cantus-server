@@ -416,6 +416,7 @@ pub async fn create_release(
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
     state.small.wake();
+    state.library.wake_bucket();
     Ok(Json(details))
 }
 

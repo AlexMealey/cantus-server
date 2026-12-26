@@ -5,7 +5,7 @@ use axum::{
     body::Body,
     extract::{Path, Request, State},
     http::{HeaderValue, header},
-    response::Response,
+    response::{IntoResponse, Redirect, Response},
 };
 use serde::{Deserialize, Serialize};
 use tower_http::services::ServeFile;
@@ -18,7 +18,7 @@ use crate::{
         session::{self, CurrentUser},
     },
     error::{ApiError, ErrorBody},
-    library::token,
+    library::{bucket, mime, token},
 };
 
 #[derive(Serialize, ToSchema)]
@@ -84,13 +84,15 @@ async fn serve(path: PathBuf, mime: &'static str, request: Request) -> Result<Re
 
 /// Stream a song
 ///
-/// Supports byte ranges.
+/// Supports byte ranges. The file may be at another address, which works for
+/// 12 to 24 hours.
 #[utoipa::path(
     get, path = "/media/audio/{id}", operation_id = "getAudio", tag = "media",
     params(("id" = String, Path), Access),
     responses(
         (status = 200, description = "The whole file", content_type = "audio/*"),
         (status = 206, description = "The requested range", content_type = "audio/*"),
+        (status = 307, description = "`Location` holds the address of the file"),
         (status = "4XX", body = ErrorBody, description = "Invalid token or no such file"),
     )
 )]
@@ -101,18 +103,24 @@ pub async fn audio(
     request: Request,
 ) -> Result<Response, ApiError> {
     authorize(&state, &access).await?;
-    let (sha256, format): (String, String) =
-        sqlx::query_as("SELECT sha256, format FROM audio_files WHERE id = ?")
-            .bind(id)
+    let (sha256, format, moved): (String, String, bool) =
+        sqlx::query_as("SELECT sha256, format, in_bucket FROM audio_files WHERE id = ?")
+            .bind(&id)
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound)?;
-    let mime = match format.as_str() {
-        "flac" => "audio/flac",
-        "mp3" => "audio/mpeg",
-        _ => "audio/mp4",
-    };
-    serve(state.library.audio_path(&sha256, &format), mime, request).await
+    let path = state.library.audio_path(&sha256, &format);
+    if let Some(bucket) = &state.library.bucket
+        // It may have moved just now, or since the backup that this database comes from.
+        && (moved || !path.is_file())
+    {
+        let mode = request.headers().get("sec-fetch-mode");
+        let cors = mode.is_some_and(|mode| mode == "cors");
+        let key = bucket::key(&sha256, &format);
+        let link = bucket.storage.link(&key, now(), cors);
+        return Ok(Redirect::temporary(&link).into_response());
+    }
+    serve(path, mime(&format), request).await
 }
 
 /// Stream the smaller copy of a song

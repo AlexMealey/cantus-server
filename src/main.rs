@@ -1,7 +1,7 @@
 use std::{io::IsTerminal, path::PathBuf};
 
 use anyhow::Context;
-use cantus_server::{api, backup, config::Config, healthcheck, server};
+use cantus_server::{api, backup, config::Config, healthcheck, s3::Storage, server};
 use clap::{Parser, Subcommand};
 use tokio::{
     net::TcpListener,
@@ -57,7 +57,8 @@ async fn back_up() -> anyhow::Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn restore(name: Option<String>) -> anyhow::Result<()> {
-    let data_dir = Config::from_env()?.data_dir;
+    let Config { data_dir, s3, .. } = Config::from_env()?;
+    let bucket = s3.as_ref().map(Storage::new).transpose()?;
     let Some(name) = name else {
         let all = backup::Backups::new(&data_dir).list()?;
         if all.is_empty() {
@@ -68,13 +69,16 @@ async fn restore(name: Option<String>) -> anyhow::Result<()> {
         }
         return Ok(());
     };
-    let restored = backup::restore(&data_dir, &name).await?;
+    let restored = backup::restore(&data_dir, &name, bucket.as_ref()).await?;
     println!(
         "Restored {name}: {} accounts, {} songs. Everyone has to sign in again.",
         restored.accounts, restored.songs
     );
     if let Some(previous) = restored.previous {
         println!("The previous database is now {}.", previous.display());
+    }
+    if let Some(error) = restored.bucket_error {
+        println!("Could not check which music is in the bucket: {error:#}");
     }
     if !restored.missing.is_empty() {
         println!(

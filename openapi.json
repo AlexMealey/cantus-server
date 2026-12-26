@@ -1465,7 +1465,7 @@
           "media"
         ],
         "summary": "Stream a song",
-        "description": "Supports byte ranges.",
+        "description": "Supports byte ranges. The file may be at another address, which works for\n12 to 24 hours.",
         "operationId": "getAudio",
         "parameters": [
           {
@@ -1498,6 +1498,9 @@
             "content": {
               "audio/*": {}
             }
+          },
+          "307": {
+            "description": "`Location` holds the address of the file"
           },
           "4XX": {
             "description": "Invalid token or no such file",

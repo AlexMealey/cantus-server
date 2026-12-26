@@ -12,7 +12,8 @@ use lofty::{config::ParseOptions, file::AudioFile, ogg::OpusFile};
 use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
 use tokio::{fs, process::Command, sync::Notify};
 
-use super::Library;
+use super::{Library, bucket};
+use crate::s3::Fetched;
 
 /// Bytes in a millisecond of a copy, at 160 kbps
 pub const BYTES_PER_MS: i64 = 20;
@@ -44,6 +45,7 @@ struct Job {
     size: i64,
     duration_ms: i64,
     channels: i64,
+    in_bucket: bool,
 }
 
 enum Outcome {
@@ -118,15 +120,16 @@ impl Smaller {
     /// that it can be tried again later.
     async fn next(&self, library: &Library, db: &SqlitePool) -> anyhow::Result<bool> {
         // Songs in the trash wait until someone brings them back.
-        let job: Option<(String, String, String, i64, i64, i64)> = sqlx::query_as(
-            "SELECT audio_files.id, sha256, format, audio_files.size, duration_ms, channels
+        let job: Option<(String, String, String, i64, i64, i64, bool)> = sqlx::query_as(
+            "SELECT audio_files.id, sha256, format, audio_files.size, duration_ms, channels,
+                in_bucket
              FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
              WHERE state = 'waiting' AND audio_file_id IN (SELECT audio_file_id FROM recordings)
              ORDER BY requested_at, small_files.rowid LIMIT 1",
         )
         .fetch_optional(db)
         .await?;
-        let Some((id, sha256, format, size, duration_ms, channels)) = job else {
+        let Some((id, sha256, format, size, duration_ms, channels, in_bucket)) = job else {
             return Ok(false);
         };
         let job = Job {
@@ -136,13 +139,18 @@ impl Smaller {
             size,
             duration_ms,
             channels,
+            in_bucket,
         };
         check_space(library, db, &job).await?;
         let partial = library
             .dir
             .join("small")
             .join(format!("{}.partial", job.id));
-        let outcome = match self.convert(library, &job, &partial).await {
+        // Only used if the original is in the bucket
+        let fetched = partial.with_extension("original.partial");
+        let outcome = self.convert(library, &job, &partial, &fetched).await;
+        let _ = fs::remove_file(&fetched).await;
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 let _ = fs::remove_file(&partial).await;
@@ -157,6 +165,7 @@ impl Smaller {
             tracing::warn!(audio = job.id, reason, "cannot make a smaller file");
         }
         finish(library, db, &job, &partial, outcome).await?;
+        library.wake_bucket();
         Ok(true)
     }
 
@@ -165,10 +174,29 @@ impl Smaller {
         library: &Library,
         job: &Job,
         partial: &Path,
+        fetched: &Path,
     ) -> anyhow::Result<Outcome> {
-        let original = library.audio_path(&job.sha256, &job.format);
-        if !fs::try_exists(&original).await? {
-            return Ok(Outcome::Failed("The original is missing.".into()));
+        let mut original = library.audio_path(&job.sha256, &job.format);
+        if job.in_bucket || !fs::try_exists(&original).await? {
+            let found = match &library.bucket {
+                Some(bucket) => {
+                    let key = bucket::key(&job.sha256, &job.format);
+                    bucket.storage.get(&key, fetched, &job.sha256).await?
+                }
+                None => Fetched::Missing,
+            };
+            match found {
+                Fetched::Whole => {}
+                Fetched::Missing => {
+                    return Ok(Outcome::Failed("The original is missing.".into()));
+                }
+                Fetched::Damaged => {
+                    return Ok(Outcome::Failed(
+                        "The original in the bucket is damaged.".into(),
+                    ));
+                }
+            }
+            original = fetched.to_owned();
         }
         let mut command = self.command();
         // The format is known, so ffmpeg must not guess: some formats refer to other files.
@@ -243,7 +271,8 @@ async fn check_space(library: &Library, db: &SqlitePool, job: &Job) -> anyhow::R
         sqlx::query_scalar("SELECT coalesce(sum(size), 0) FROM uploads WHERE state = 'receiving'")
             .fetch_one(db)
             .await?;
-    let needed = job.duration_ms * BYTES_PER_MS;
+    let fetched = if job.in_bucket { job.size } else { 0 };
+    let needed = job.duration_ms * BYTES_PER_MS + fetched;
     if !library.has_space(needed as u64, promised as u64)? {
         bail!("the disk is almost full");
     }

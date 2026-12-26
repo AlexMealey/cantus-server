@@ -4,6 +4,8 @@ use anyhow::{Context, bail, ensure};
 use axum::http::{HeaderValue, Uri};
 use reqwest::Url;
 
+use crate::s3;
+
 /// Runtime settings, read from `CANTUS_*` environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -25,6 +27,8 @@ pub struct Config {
     pub services: Services,
     /// The program that makes smaller files
     pub ffmpeg: String,
+    /// Where originals go. They stay in `data_dir` if unset.
+    pub s3: Option<s3::Settings>,
 }
 
 /// Where to look up music. Mirrors work too.
@@ -96,6 +100,7 @@ impl Config {
             },
             ffmpeg: get("CANTUS_FFMPEG").unwrap_or_else(|| "ffmpeg".into()),
             shutdown_grace: Duration::from_secs(8),
+            s3: bucket(get)?,
             services: Services {
                 musicbrainz: service("CANTUS_MUSICBRAINZ_URL", "https://musicbrainz.org/ws/2")?,
                 cover_art: service("CANTUS_COVER_ART_URL", "https://coverartarchive.org")?,
@@ -104,6 +109,43 @@ impl Config {
             },
         })
     }
+}
+
+const S3: [&str; 5] = [
+    "CANTUS_S3_ENDPOINT",
+    "CANTUS_S3_REGION",
+    "CANTUS_S3_BUCKET",
+    "CANTUS_S3_ACCESS_KEY",
+    "CANTUS_S3_SECRET_KEY",
+];
+
+/// All or none of these settings are needed.
+fn bucket(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<s3::Settings>> {
+    let values = S3.map(get);
+    if values.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    for (key, value) in S3.iter().zip(&values) {
+        ensure!(value.is_some(), "{key} is missing. A bucket needs it too");
+    }
+    let [endpoint, region, bucket, access_key, secret_key] = values.map(Option::unwrap_or_default);
+    let endpoint = Url::parse(&endpoint)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .filter(|url| url.path() == "/" && url.query().is_none() && url.username().is_empty());
+    let named = |byte: u8| byte.is_ascii_alphanumeric() || b".-_".contains(&byte);
+    ensure!(
+        bucket.bytes().all(named),
+        "CANTUS_S3_BUCKET must be only the bucket's name"
+    );
+    Ok(Some(s3::Settings {
+        endpoint: endpoint
+            .context("CANTUS_S3_ENDPOINT must be like https://s3.example, without the bucket")?,
+        region,
+        bucket,
+        access_key,
+        secret_key,
+    }))
 }
 
 /// Normalises to the form browsers send in `Origin`, so that a trailing slash
@@ -173,6 +215,34 @@ mod tests {
                 "http://localhost:5173"
             ]
         );
+    }
+
+    #[test]
+    fn a_bucket_needs_all_of_its_settings() {
+        let all = [
+            ("CANTUS_S3_ENDPOINT", "https://s3.example"),
+            ("CANTUS_S3_REGION", "auto"),
+            ("CANTUS_S3_BUCKET", "music"),
+            ("CANTUS_S3_ACCESS_KEY", "key"),
+            ("CANTUS_S3_SECRET_KEY", "secret"),
+        ];
+        assert!(config(&[]).unwrap().s3.is_none());
+        assert_eq!(config(&all).unwrap().s3.unwrap().bucket, "music");
+        for index in 0..all.len() {
+            let mut some = all;
+            some[index].1 = "";
+            let error = config(&some).unwrap_err().to_string();
+            assert!(error.starts_with(all[index].0), "{error}");
+        }
+        for (index, value) in [
+            (0, "s3.example"),
+            (0, "https://s3.example/music"),
+            (2, "a/b"),
+        ] {
+            let mut wrong = all;
+            wrong[index].1 = value;
+            assert!(config(&wrong).is_err(), "{value}");
+        }
     }
 
     #[test]

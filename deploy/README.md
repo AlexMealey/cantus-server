@@ -156,6 +156,52 @@ cantus-server` in step 3 to get their security updates.
 Caddy updates separately: `docker compose pull caddy`, then
 `docker compose up -d --no-build`.
 
+## Music in a bucket
+
+The original music files can be in a bucket at any provider with an
+S3-compatible interface, such as Backblaze B2 or Cloudflare R2. The database,
+covers and smaller copies stay on the VPS. This helps if the disk is too small
+for the music.
+
+1. Create a **private** bucket that only this server uses, and a key that may
+   list, read, write and delete files in this bucket only.
+2. Allow web pages to read from it (a CORS rule). Downloads for offline use and
+   the search for duplicates need this. Allow the method `GET` from the origin
+   `https://music.example`. If the web app is on another host than the server,
+   allow the origin `*`: files still only open with a signed address.
+3. Turn off versions of files, or let the bucket delete old versions after some
+   days. Otherwise deleted music keeps costing money.
+4. Make a copy of everything, as described under Backups.
+5. Set the five `CANTUS_S3_` variables in `.env`. The provider shows the endpoint
+   and region; for R2, the region is `auto`. Then run
+   `docker compose up -d --no-build`.
+
+New songs still go to the VPS first, which checks them. Once published, and
+after their smaller copy is made, they move to the bucket in the background, as
+do all songs that are already there. A file is only deleted from the VPS when the
+bucket has it. While the bucket cannot be reached, songs stay on the VPS and
+the server tries again every five minutes. Problems are in
+`docker compose logs server`.
+
+To play an original, devices are sent to an address at the provider that works
+for 12 to 24 hours, even if the person signs out in the meantime. Smaller copies
+still come from the VPS.
+
+**Backups:** the `rsync` command above no longer finds the music. Copy the bucket
+too, for example with [rclone](https://rclone.org/s3/) on your **PC**:
+
+```sh
+rclone copy my-bucket:my-cantus-music/music cantus-backup/music
+```
+
+On a new machine, use the same variables in `.env`. Restoring a backup looks for
+music in the bucket as well.
+
+**To stop using the bucket**, or to go back to a version of Cantus without this
+feature, stop the server and copy the bucket's `music` folder into
+`/srv/cantus/music`. Then run `chown -R 10001:10001 /srv/cantus/music`, remove the
+variables and start again. Without the files, the server refuses to start.
+
 ## Web app on another host
 
 The web app can also be on a static host such as Cloudflare Pages. Give the

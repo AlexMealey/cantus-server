@@ -7,5 +7,6 @@ pub mod error;
 pub mod healthcheck;
 pub mod library;
 pub mod lookup;
+pub mod s3;
 pub mod server;
 mod web;

@@ -11,11 +11,14 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+use futures_util::{StreamExt, stream};
 use sqlx::{Connection, SqliteConnection, SqlitePool};
 
 use crate::{
     auth::now,
     db::{self, MIGRATOR},
+    library::bucket,
+    s3::Storage,
 };
 
 const NIGHTLY: &str = "cantus-";
@@ -211,15 +214,21 @@ pub struct Restored {
     pub previous: Option<PathBuf>,
     pub accounts: i64,
     pub songs: i64,
-    /// Music and covers that the backup expects but which are not on the disk
+    /// Music and covers that the backup expects but which are neither on the disk nor in the bucket
     pub missing: Vec<PathBuf>,
+    /// Why the bucket could not be asked about more missing files
+    pub bucket_error: Option<anyhow::Error>,
 }
 
 /// Replaces the database with a backup. The previous one is kept.
 ///
 /// Everyone has to sign in again and open links stop working: the backup may
 /// contain some that were revoked or used since.
-pub async fn restore(data_dir: &Path, name: &str) -> anyhow::Result<Restored> {
+pub async fn restore(
+    data_dir: &Path,
+    name: &str,
+    bucket: Option<&Storage>,
+) -> anyhow::Result<Restored> {
     let _lock = lock(data_dir)?;
     let backups = Backups::new(data_dir);
     let source = backups.find(name)?;
@@ -238,7 +247,7 @@ pub async fn restore(data_dir: &Path, name: &str) -> anyhow::Result<Restored> {
         .context("the backup is damaged, or the disk is full")?;
     db.close().await?;
     let mut db = open(&prepared).await?;
-    let checked = prepare(&mut db, data_dir).await;
+    let checked = prepare(&mut db, data_dir, bucket).await;
     db.close().await?;
     let mut restored = match checked {
         Ok(restored) => restored,
@@ -278,7 +287,11 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<Restored> {
+async fn prepare(
+    db: &mut SqliteConnection,
+    data_dir: &Path,
+    bucket: Option<&Storage>,
+) -> anyhow::Result<Restored> {
     let health: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
         .fetch_one(&mut *db)
         .await?;
@@ -295,6 +308,8 @@ async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<R
     for (table, sql) in [
         ("sessions", "DELETE FROM sessions"),
         ("links", "DELETE FROM links"),
+        // Later versions of the library may need these files.
+        ("bucket_leftovers", "DELETE FROM bucket_leftovers"),
     ] {
         if has_table(db, table).await? {
             sqlx::query(sql).execute(&mut *db).await?;
@@ -319,14 +334,36 @@ async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<R
         .fetch_all(&mut *db)
         .await?;
     }
-    let paths = files
-        .iter()
-        .map(|(folder, hash, format)| crate::library::stored_path(data_dir, folder, hash, format));
+    let (mut missing, mut elsewhere) = (Vec::new(), Vec::new());
+    for (folder, hash, format) in files {
+        let path = crate::library::stored_path(data_dir, &folder, &hash, &format);
+        if path.is_file() {
+            continue;
+        }
+        match bucket {
+            Some(bucket) if folder == "music" => elsewhere
+                .push(async move { (bucket.size(&bucket::key(&hash, &format)).await, path) }),
+            _ => missing.push(path),
+        }
+    }
+    let mut bucket_error = None;
+    let mut replies = stream::iter(elsewhere).buffer_unordered(16);
+    while let Some((size, path)) = replies.next().await {
+        match size {
+            Ok(Some(_)) => {}
+            Ok(None) => missing.push(path),
+            Err(error) => {
+                bucket_error = Some(error);
+                break;
+            }
+        }
+    }
     Ok(Restored {
         previous: None,
         accounts,
         songs,
-        missing: paths.filter(|path| !path.is_file()).collect(),
+        missing,
+        bucket_error,
     })
 }
 

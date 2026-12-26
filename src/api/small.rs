@@ -108,5 +108,6 @@ pub async fn stop_small_files(
     sqlx::query("DELETE FROM small_files WHERE state = 'waiting'")
         .execute(&state.db)
         .await?;
+    state.library.wake_bucket();
     Ok(StatusCode::NO_CONTENT)
 }

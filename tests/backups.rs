@@ -94,7 +94,7 @@ async fn restores_onto_the_same_and_onto_a_new_server() {
     let Server { data, db, .. } = server;
     db.close().await;
 
-    let restored = backup::restore(data.path(), &name).await.unwrap();
+    let restored = backup::restore(data.path(), &name, None).await.unwrap();
     assert_eq!((restored.accounts, restored.songs), (1, 3));
     assert_eq!(restored.missing, Vec::<std::path::PathBuf>::new());
     let previous = restored.previous.unwrap();
@@ -109,14 +109,14 @@ async fn restores_onto_the_same_and_onto_a_new_server() {
     // The database from before the restore can come back too.
     let Server { data, db, .. } = server;
     db.close().await;
-    let undone = backup::restore(data.path(), previous.to_str().unwrap())
+    let undone = backup::restore(data.path(), previous.to_str().unwrap(), None)
         .await
         .unwrap();
     assert_eq!(undone.accounts, 2);
 
     // A new machine, with a copy of the files but only one song.
     let new = TempDir::new().unwrap();
-    let restored = backup::restore(new.path(), copy.to_str().unwrap())
+    let restored = backup::restore(new.path(), copy.to_str().unwrap(), None)
         .await
         .unwrap();
     assert_eq!(restored.missing.len(), 3);
@@ -126,7 +126,7 @@ async fn restores_onto_the_same_and_onto_a_new_server() {
         let old = data.path().join(path.strip_prefix(new.path()).unwrap());
         std::fs::copy(old, path).unwrap();
     }
-    let restored = backup::restore(new.path(), copy.to_str().unwrap())
+    let restored = backup::restore(new.path(), copy.to_str().unwrap(), None)
         .await
         .unwrap();
     assert_eq!(restored.missing.len(), 2);
@@ -144,7 +144,7 @@ async fn refuses_what_would_do_harm() {
     let data = server.data.path();
     let good = backup::create(data).await.unwrap();
     let refused = async |name: &str, reason: &str| {
-        let error = backup::restore(data, name).await.err().unwrap();
+        let error = backup::restore(data, name, None).await.err().unwrap();
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert!(!data.join("cantus.restoring").exists());
     };
