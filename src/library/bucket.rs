@@ -1,52 +1,86 @@
-//! Moves originals to a bucket once nothing here needs them any more. Covers
-//! and smaller copies stay on the disk.
+//! Moves music to a bucket once nothing here needs it any more: smaller copies,
+//! and the originals that someone wants to keep. The other originals are deleted
+//! when the bucket has their smaller copy. Covers stay on the disk. Also copies
+//! the nightly backups of the database there.
 //!
-//! Only `work` changes the bucket, one file at a time.
+//! Only `work` changes the music in the bucket, one file at a time, and only
+//! `copy_backups` the backups.
 
-use std::{io, path::Path, time::Duration};
+use std::{collections::BTreeSet, io, path::Path, time::Duration};
 
 use anyhow::Context;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteExecutor, SqlitePool};
 use tokio::{fs, sync::Notify};
 
-use super::{Library, hex, mime};
-use crate::s3::{Settings, Storage};
+use super::{Library, folder, hex, mime};
+use crate::{
+    backup::{Backups, KEEP_NIGHTLY, NIGHTLY},
+    s3::{Settings, Storage},
+};
 
 /// Looks again after this long, for songs that nobody announced.
 const PAUSE: Duration = Duration::from_secs(60 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 /// Then the bucket has a problem, and not just one file.
 const MAX_FAILURES: usize = 3;
+const BACKUPS: &str = "backups/";
 
 pub struct Bucket {
     pub storage: Storage,
     wake: Notify,
+    backup_made: Notify,
 }
 
+/// An original, or a smaller copy.
 #[derive(sqlx::FromRow)]
-struct Original {
+struct Song {
+    /// Of the audio file, also for smaller copies
     id: String,
+    /// Of the original, also for smaller copies
     sha256: String,
     format: String,
     size: i64,
 }
 
-impl Original {
+impl Song {
     fn key(&self) -> String {
         key(&self.sha256, &self.format)
+    }
+
+    fn is_small(&self) -> bool {
+        self.format == "opus"
+    }
+
+    /// Notes whether it is in the bucket. Returns false if the song is gone.
+    async fn set_moved(&self, db: impl SqliteExecutor<'_>, moved: bool) -> sqlx::Result<bool> {
+        let sql = if self.is_small() {
+            "UPDATE small_files SET in_bucket = ? WHERE audio_file_id = ? AND state = 'ready'"
+        } else {
+            "UPDATE audio_files SET in_bucket = ?, original = 'keep' WHERE id = ?"
+        };
+        let updated = sqlx::query(sql).bind(moved).bind(&self.id).execute(db);
+        Ok(updated.await?.rows_affected() > 0)
     }
 }
 
 /// The same as the path in the data directory, so that files can be copied back.
 pub fn key(sha256: &str, format: &str) -> String {
-    format!("music/{}/{sha256}.{format}", &sha256[..2])
+    format!("{}/{}/{sha256}.{format}", folder(format), &sha256[..2])
 }
 
 /// Without a bucket, songs that were moved to one can only be played if someone
 /// copied their files back.
 pub async fn check_absent(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
-    let moved = moved(db).await?;
+    // Other smaller copies can be made again.
+    let moved: Vec<Song> = sqlx::query_as(
+        "SELECT id, sha256, format, size FROM audio_files WHERE in_bucket = 1
+         UNION ALL SELECT id, sha256, 'opus', small_files.size
+         FROM small_files JOIN audio_files ON id = audio_file_id
+         WHERE small_files.in_bucket = 1 AND original = 'gone'",
+    )
+    .fetch_all(db)
+    .await?;
     let gone = moved
         .iter()
         .filter(|file| !library.audio_path(&file.sha256, &file.format).is_file())
@@ -54,23 +88,18 @@ pub async fn check_absent(library: &Library, db: &SqlitePool) -> anyhow::Result<
     // A few may be lost for good, which must not keep the server from starting.
     anyhow::ensure!(
         gone == 0 || gone < moved.len(),
-        "{gone} songs are in a bucket. Set the CANTUS_S3_ variables, or copy its music folder back"
+        "{gone} songs are in a bucket. Set the CANTUS_S3_ variables, or copy its music and small folders back"
     );
     if gone > 0 {
         tracing::error!("{gone} songs that were in a bucket are missing");
     }
-    if !moved.is_empty() {
-        sqlx::query("UPDATE audio_files SET in_bucket = 0")
-            .execute(db)
-            .await?;
+    for sql in [
+        "UPDATE audio_files SET in_bucket = 0 WHERE in_bucket = 1",
+        "UPDATE small_files SET in_bucket = 0 WHERE in_bucket = 1",
+    ] {
+        sqlx::query(sql).execute(db).await?;
     }
     Ok(())
-}
-
-async fn moved(db: &SqlitePool) -> sqlx::Result<Vec<Original>> {
-    sqlx::query_as("SELECT id, sha256, format, size FROM audio_files WHERE in_bucket = 1")
-        .fetch_all(db)
-        .await
 }
 
 impl Bucket {
@@ -78,12 +107,79 @@ impl Bucket {
         Ok(Self {
             storage: Storage::new(settings)?,
             wake: Notify::new(),
+            backup_made: Notify::new(),
         })
     }
 
     /// Call when there may be something to move or delete.
     pub fn wake(&self) {
         self.wake.notify_one();
+    }
+
+    pub fn wake_backups(&self) {
+        self.backup_made.notify_one();
+    }
+
+    /// Never returns. Runs next to `work`, because moving a library can take days.
+    pub async fn copy_backups(&self, backups: &Backups) {
+        // What was here the last time, to ask the bucket only after a change.
+        let mut copied = BTreeSet::new();
+        loop {
+            let pause = match self.copy_new_backups(backups, &mut copied).await {
+                Ok(()) => PAUSE,
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    tracing::warn!(error, "cannot copy the database backups to the bucket");
+                    RETRY
+                }
+            };
+            tokio::select! {
+                () = self.backup_made.notified() => {}
+                () = tokio::time::sleep(pause) => {}
+            }
+        }
+    }
+
+    async fn copy_new_backups(
+        &self,
+        backups: &Backups,
+        copied: &mut BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let here: BTreeSet<String> = backups
+            .list()?
+            .into_iter()
+            .map(|backup| backup.name)
+            .filter(|name| name.starts_with(NIGHTLY))
+            .collect();
+        if here == *copied {
+            return Ok(());
+        }
+        let keys = self.storage.list(&format!("{BACKUPS}{NIGHTLY}")).await?;
+        let there: BTreeSet<String> = keys
+            .iter()
+            .filter_map(|key| key.strip_prefix(BACKUPS))
+            .filter(|name| name.ends_with(".db"))
+            .map(str::to_owned)
+            .collect();
+        // The names contain the date. A new machine has none of the bucket's
+        // backups, so being gone here is no reason to delete one there.
+        let all: Vec<_> = here.union(&there).collect();
+        let keep = &all[all.len().saturating_sub(KEEP_NIGHTLY)..];
+        for name in here.difference(&there).filter(|name| keep.contains(name)) {
+            let path = backups.path(name);
+            let read = path.clone();
+            let sha256 = tokio::task::spawn_blocking(move || hash(&read)).await??;
+            let key = format!("{BACKUPS}{name}");
+            self.storage
+                .put(&key, &path, &sha256, "application/octet-stream")
+                .await?;
+            tracing::info!(name, "database backup copied to the bucket");
+        }
+        for name in there.iter().filter(|name| !keep.contains(name)) {
+            self.storage.delete(&format!("{BACKUPS}{name}")).await?;
+        }
+        *copied = here;
+        Ok(())
     }
 
     /// Never returns. `shrinking` says whether smaller copies are being made:
@@ -117,7 +213,15 @@ impl Bucket {
 
     /// After a start: files that are here although they were moved.
     async fn tidy(&self, library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
-        for file in moved(db).await? {
+        let moved: Vec<Song> = sqlx::query_as(
+            "SELECT id, sha256, format, size FROM audio_files WHERE in_bucket = 1
+             UNION ALL SELECT id, sha256, 'opus', small_files.size
+             FROM small_files JOIN audio_files ON id = audio_file_id
+             WHERE small_files.in_bucket = 1",
+        )
+        .fetch_all(db)
+        .await?;
+        for file in moved {
             let path = library.audio_path(&file.sha256, &file.format);
             if !fs::try_exists(&path).await? {
                 continue;
@@ -126,26 +230,33 @@ impl Bucket {
                 remove(&path).await?;
             } else {
                 // The bucket lost it, so it moves again.
-                sqlx::query("UPDATE audio_files SET in_bucket = 0 WHERE id = ?")
-                    .bind(&file.id)
-                    .execute(db)
-                    .await?;
+                file.set_moved(db, false).await?;
             }
+        }
+        let dropped: Vec<(String, String)> =
+            sqlx::query_as("SELECT sha256, format FROM audio_files WHERE original = 'gone'")
+                .fetch_all(db)
+                .await?;
+        for (sha256, format) in dropped {
+            remove(&library.audio_path(&sha256, &format)).await?;
         }
         Ok(())
     }
 
     async fn delete_leftovers(&self, db: &SqlitePool) -> anyhow::Result<()> {
         let leftovers: Vec<(String, String)> = sqlx::query_as(
-            "SELECT sha256, format FROM bucket_leftovers
-             WHERE sha256 NOT IN (SELECT sha256 FROM audio_files)",
+            "SELECT sha256, format FROM bucket_leftovers AS leftover WHERE NOT EXISTS
+                (SELECT 1 FROM audio_files WHERE sha256 = leftover.sha256
+                 AND iif(leftover.format = 'opus',
+                    id IN (SELECT audio_file_id FROM small_files), original <> 'gone'))",
         )
         .fetch_all(db)
         .await?;
         for (sha256, format) in leftovers {
             self.storage.delete(&key(&sha256, &format)).await?;
-            sqlx::query("DELETE FROM bucket_leftovers WHERE sha256 = ?")
+            sqlx::query("DELETE FROM bucket_leftovers WHERE sha256 = ? AND format = ?")
                 .bind(sha256)
+                .bind(format)
                 .execute(db)
                 .await?;
         }
@@ -158,18 +269,34 @@ impl Bucket {
         db: &SqlitePool,
         shrinking: bool,
     ) -> anyhow::Result<()> {
+        // From before a restart
+        self.drop_originals(library, db).await?;
         // Songs in the trash and unpublished ones stay: they may go soon.
-        let files: Vec<Original> = sqlx::query_as(
-            "SELECT id, sha256, format, size FROM audio_files
+        // Smaller copies are first, because they free the most space.
+        let files: Vec<Song> = sqlx::query_as(
+            "SELECT id, sha256, 'opus' AS format, small_files.size AS size
+             FROM small_files JOIN audio_files ON id = audio_file_id
+             WHERE state = 'ready' AND small_files.in_bucket = 0
+                AND id IN (SELECT audio_file_id FROM recordings)
+             UNION ALL
+             SELECT id, sha256, format, size FROM audio_files
              WHERE in_bucket = 0 AND id IN (SELECT audio_file_id FROM recordings)
-             ORDER BY rowid",
+                AND (original = 'keep' OR original = 'drop' AND id NOT IN
+                    (SELECT audio_file_id FROM small_files WHERE state = 'ready'))",
         )
         .fetch_all(db)
         .await?;
         let mut failures = 0;
         let mut result = Ok(());
         for file in files {
-            if let Err(error) = self.move_one(library, db, &file, shrinking).await {
+            let moved = async {
+                self.move_one(library, db, &file, shrinking).await?;
+                if file.is_small() {
+                    self.drop_originals(library, db).await?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(error) = moved.await {
                 failures += 1;
                 result = Err(error.context(format!("cannot move {}", file.key())));
                 if failures == MAX_FAILURES {
@@ -180,11 +307,54 @@ impl Bucket {
         result
     }
 
+    /// Deletes originals that nobody wants to keep, if the bucket has their
+    /// smaller copy. There is no way back, so this asks the bucket once more.
+    async fn drop_originals(&self, library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
+        let files: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT id, sha256, format, small_files.size
+             FROM small_files JOIN audio_files ON id = audio_file_id
+             WHERE original = 'drop' AND audio_files.in_bucket = 0
+                AND state = 'ready' AND small_files.in_bucket = 1",
+        )
+        .fetch_all(db)
+        .await?;
+        for (id, sha256, format, size) in files {
+            let there = self.storage.size(&key(&sha256, "opus")).await?;
+            if there != Some(size as u64) {
+                tracing::error!(sha256, "the bucket lost a song, so its original stays here");
+                sqlx::query(
+                    "UPDATE small_files SET state = 'failed', size = NULL, in_bucket = 0,
+                        error = 'The bucket lost it.'
+                     WHERE audio_file_id = ?",
+                )
+                .bind(&id)
+                .execute(db)
+                .await?;
+                sqlx::query("UPDATE audio_files SET original = 'keep' WHERE id = ?")
+                    .bind(&id)
+                    .execute(db)
+                    .await?;
+                continue;
+            }
+            let _files = library.files.lock().await;
+            let updated = sqlx::query(
+                "UPDATE audio_files SET original = 'gone' WHERE id = ? AND original = 'drop'",
+            )
+            .bind(&id)
+            .execute(db)
+            .await?;
+            if updated.rows_affected() > 0 {
+                remove(&library.audio_path(&sha256, &format)).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn move_one(
         &self,
         library: &Library,
         db: &SqlitePool,
-        file: &Original,
+        file: &Song,
         shrinking: bool,
     ) -> anyhow::Result<()> {
         let path = library.audio_path(&file.sha256, &file.format);
@@ -193,10 +363,7 @@ impl Bucket {
             // The database can be older than the bucket, for example after
             // going back to a backup.
             if self.storage.size(&key).await? == Some(file.size as u64) {
-                sqlx::query("UPDATE audio_files SET in_bucket = 1 WHERE id = ?")
-                    .bind(&file.id)
-                    .execute(db)
-                    .await?;
+                file.set_moved(db, true).await?;
             } else {
                 tracing::warn!(key, "a music file is missing, here and in the bucket");
             }
@@ -221,7 +388,7 @@ impl Bucket {
                 return Ok(());
             }
         };
-        if sha256 != file.sha256 {
+        if !file.is_small() && sha256 != file.sha256 {
             tracing::error!(key, "a music file is damaged, so it stays here");
             return Ok(());
         }
@@ -246,17 +413,14 @@ impl Bucket {
         if shrinking && waits {
             return Ok(());
         }
-        let updated = sqlx::query("UPDATE audio_files SET in_bucket = 1 WHERE id = ?")
-            .bind(&file.id)
-            .execute(&mut *db)
-            .await?;
-        if updated.rows_affected() == 0 {
+        if !file.set_moved(&mut *db, true).await? {
             // Deleted in the meantime.
             self.wake();
             return Ok(());
         }
-        sqlx::query("DELETE FROM bucket_leftovers WHERE sha256 = ?")
+        sqlx::query("DELETE FROM bucket_leftovers WHERE sha256 = ? AND format = ?")
             .bind(&file.sha256)
+            .bind(&file.format)
             .execute(&mut *db)
             .await?;
         db.commit().await?;
@@ -277,7 +441,10 @@ fn hash(path: &Path) -> io::Result<String> {
 }
 
 async fn remove(path: &Path) -> anyhow::Result<()> {
-    fs::remove_file(path)
-        .await
-        .with_context(|| format!("cannot remove {}", path.display()))
+    match fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }

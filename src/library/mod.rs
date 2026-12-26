@@ -40,10 +40,16 @@ pub fn stored_path(dir: &Path, folder: &str, hash: &str, extension: &str) -> Pat
     dir.join(folder).join(&hash[..2]).join(name)
 }
 
+/// Smaller copies are apart, because they can usually be made again.
+fn folder(format: &str) -> &'static str {
+    if format == "opus" { "small" } else { "music" }
+}
+
 pub fn mime(format: &str) -> &'static str {
     match format {
         "flac" => "audio/flac",
         "mp3" => "audio/mpeg",
+        "opus" => "audio/ogg",
         _ => "audio/mp4",
     }
 }
@@ -59,7 +65,7 @@ pub struct Library {
     /// Checking a file reads all of it. One at a time suits a hard disk.
     pub processing: Semaphore,
     writing: Mutex<HashSet<String>>,
-    /// Where originals go, if there is one.
+    /// Where music goes, if there is one.
     pub bucket: Option<bucket::Bucket>,
 }
 
@@ -94,17 +100,24 @@ impl Library {
         }
     }
 
+    /// Call when there is a new nightly backup.
+    pub fn wake_backups(&self) {
+        if let Some(bucket) = &self.bucket {
+            bucket.wake_backups();
+        }
+    }
+
     pub fn upload_path(&self, id: &str) -> PathBuf {
         self.dir.join("uploads").join(id)
     }
 
     pub fn audio_path(&self, sha256: &str, format: &str) -> PathBuf {
-        self.stored("music", sha256, format)
+        self.stored(folder(format), sha256, format)
     }
 
     /// The smaller copy of an audio file, named after the original.
     pub fn small_path(&self, sha256: &str) -> PathBuf {
-        self.stored("small", sha256, "opus")
+        self.audio_path(sha256, "opus")
     }
 
     pub fn image_path(&self, id: &str, format: &str) -> PathBuf {
@@ -160,11 +173,14 @@ impl Library {
         .await?;
         if self.bucket.is_some() {
             for (hash, format) in &audio {
-                sqlx::query("INSERT INTO bucket_leftovers VALUES (?, ?) ON CONFLICT DO NOTHING")
-                    .bind(hash)
-                    .bind(format)
-                    .execute(&mut *transaction)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO bucket_leftovers VALUES (?1, ?2), (?1, 'opus')
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(hash)
+                .bind(format)
+                .execute(&mut *transaction)
+                .await?;
             }
         }
         transaction.commit().await?;

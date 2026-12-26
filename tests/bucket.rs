@@ -71,6 +71,20 @@ async fn answer(
             files.insert(path, (headers, body));
             StatusCode::OK.into_response()
         }
+        Method::GET
+            if uri
+                .query()
+                .is_some_and(|query| query.starts_with("list-type=2")) =>
+        {
+            let prefix = uri.query().unwrap().split_once("prefix=").unwrap().1;
+            let prefix = format!("/cantus-test/{}", prefix.replace("%2F", "/"));
+            let keys = files.keys().filter(|path| path.starts_with(&prefix));
+            let keys: String = keys
+                .map(|path| path.strip_prefix("/cantus-test/").unwrap())
+                .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+                .collect();
+            format!("<ListBucketResult>{keys}</ListBucketResult>").into_response()
+        }
         Method::DELETE if fake.keep.load(Ordering::SeqCst) => StatusCode::FORBIDDEN.into_response(),
         Method::DELETE => {
             files.remove(&path);
@@ -129,6 +143,9 @@ impl Remote {
         for name in TONES {
             storage.delete(&tone_key(name)).await.unwrap();
         }
+        for key in storage.list("backups/").await.unwrap() {
+            storage.delete(&key).await.unwrap();
+        }
         Self {
             endpoint,
             storage,
@@ -174,7 +191,16 @@ async fn work<F: Future<Output = bool>>(server: &Server, done: impl Fn() -> F) {
     tokio::select! {
         () = bucket.work(&state.library, &server.db, state.small.available) => {}
         () = finished => {}
-        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow"),
+        () = tokio::time::sleep(Duration::from_secs(20)) => {
+            let songs: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+                "SELECT original, audio_files.in_bucket, coalesce(error, state)
+                 FROM audio_files LEFT JOIN small_files ON audio_file_id = id",
+            )
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+            panic!("too slow: {songs:?}")
+        }
     }
 }
 
@@ -280,7 +306,7 @@ async fn deleted_songs_leave_the_bucket_with_the_trash() {
             .await
             .unwrap()
     };
-    assert_eq!(left().await, 3);
+    assert_eq!(left().await, 6, "with their smaller copies");
     work(&server, async || {
         moved(&server).await == 1 && left().await == 0
     })
@@ -414,6 +440,114 @@ async fn older_backups_find_songs_that_moved_since() {
     assert_eq!(play(&server, &root, &album, 0).await.0, 307);
 }
 
+/// Copies backups until the bucket has exactly these, given by their day in January.
+async fn copy_backups(remote: &Remote, server: &Server, days: std::ops::RangeInclusive<u32>) {
+    let expected: Vec<_> = days
+        .map(|day| format!("backups/cantus-2026-01-{day:02}.db"))
+        .collect();
+    let finished = async {
+        loop {
+            let mut found = remote
+                .storage
+                .list("backups/cantus-")
+                .await
+                .unwrap_or_default();
+            found.sort();
+            if found == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let bucket = server.state.library.bucket.as_ref().unwrap();
+    tokio::select! {
+        () = bucket.copy_backups(&server.state.backups) => {}
+        () = finished => {}
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow: {expected:?}"),
+    }
+}
+
+/// Makes the nightly backup of a day in January.
+async fn night(server: &Server, day: u32) {
+    // 2026-01-01 at 04:00 UTC
+    let time = 1_767_240_000 + i64::from(day - 1) * 24 * 60 * 60;
+    assert!(
+        server
+            .state
+            .backups
+            .nightly(&server.db, time)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn nightly_backups_are_copied_and_old_ones_removed() {
+    let remote = Remote::new().await;
+    let (server, root) = remote.start().await;
+    server.album(&root).await;
+    // Neither is a nightly backup: one stays here, and one stays there.
+    backup::create(server.data.path()).await.unwrap();
+    let own = server.data.path().join("own");
+    std::fs::write(&own, "own").unwrap();
+    let hash = hex(&Sha256::digest(b"own"));
+    let put = remote
+        .storage
+        .put("backups/own.db", &own, &hash, "text/plain");
+    put.await.unwrap();
+
+    night(&server, 1).await;
+    night(&server, 2).await;
+    copy_backups(&remote, &server, 1..=2).await;
+    for day in 3..=16 {
+        night(&server, day).await;
+    }
+    copy_backups(&remote, &server, 3..=16).await;
+    assert_eq!(remote.storage.list("backups/").await.unwrap().len(), 15);
+
+    // A new machine keeps what the lost one copied, and can go back to it.
+    let (new, _) = remote.start().await;
+    night(&new, 17).await;
+    copy_backups(&remote, &new, 4..=17).await;
+    let Server { data, db, .. } = new;
+    db.close().await;
+    let name = "cantus-2026-01-16.db";
+    let here = server.state.backups.path(name);
+    let copy = data.path().join("backups").join(name);
+    let hash = hex(&Sha256::digest(std::fs::read(here).unwrap()));
+    let key = format!("backups/{name}");
+    let fetched = remote.storage.get(&key, &copy, &hash);
+    assert_eq!(fetched.await.unwrap(), Fetched::Whole);
+    let restored = backup::restore(data.path(), name, Some(&remote.storage));
+    let restored = restored.await.unwrap();
+    assert_eq!((restored.accounts, restored.songs), (1, 3));
+}
+
+#[tokio::test]
+async fn backups_are_copied_when_the_bucket_is_back() {
+    let remote = Remote::new().await;
+    let Some(fake) = &remote.fake else { return };
+    let (server, _) = remote.start().await;
+    fake.down.store(true, Ordering::SeqCst);
+    night(&server, 1).await;
+    let bucket = server.state.library.bucket.as_ref().unwrap();
+    let recover = async {
+        // Fails once, and then waits for five minutes or another backup.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fake.down.store(false, Ordering::SeqCst);
+        night(&server, 2).await;
+        server.state.library.wake_backups();
+        while remote.storage.list("backups/").await.unwrap().len() != 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        () = bucket.copy_backups(&server.state.backups) => {}
+        () = recover => {}
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow"),
+    }
+}
+
 #[tokio::test]
 async fn the_bucket_can_be_given_up() {
     let remote = Remote::new().await;
@@ -446,93 +580,267 @@ async fn the_bucket_can_be_given_up() {
     assert_eq!(play(&server, &root, &album, 0).await.0, 200);
 }
 
-#[tokio::test]
-async fn smaller_copies_are_made_before_and_after_moving() {
+fn ffmpeg() -> Option<String> {
     let program = std::env::var("CANTUS_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-    if Command::new(&program).arg("-version").output().is_err() {
-        eprintln!("SKIPPED: no ffmpeg. Set CANTUS_TEST_FFMPEG to its path.");
-        return;
+    if Command::new(&program).arg("-version").output().is_ok() {
+        return Some(program);
     }
-    let remote = Remote::new().await;
-    let (server, root) = remote.start().await;
+    eprintln!("SKIPPED: no ffmpeg. Set CANTUS_TEST_FFMPEG to its path.");
+    None
+}
+
+/// Three seconds, which are worth a smaller copy.
+fn noise(ffmpeg: &str) -> Vec<u8> {
     let folder = TempDir::new().unwrap();
     let path = folder.path().join("noise.flac");
-    let made = Command::new(&program)
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "anoisesrc=d=3:r=44100:a=0.3",
-        ])
-        .args(["-ac", "2"])
+    let made = Command::new(ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .args(["anoisesrc=d=3:r=44100:a=0.3", "-ac", "2"])
         .arg(&path)
         .status();
     assert!(made.unwrap().success());
-    let bytes = std::fs::read(path).unwrap();
-    let (_, location) = server.create_upload(&root, "noise.flac", bytes.len()).await;
-    server.send(&root, &location, 0, bytes.into()).await;
-    let song = server.info(&root, &location).await.1;
-    let release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"], "make_smaller": true,
+    std::fs::read(path).unwrap()
+}
+
+async fn upload(server: &Server, root: &Device, bytes: &[u8]) -> Value {
+    let (_, location) = server.create_upload(root, "noise.flac", bytes.len()).await;
+    server.send(root, &location, 0, bytes.to_vec().into()).await;
+    server.info(root, &location).await.1
+}
+
+/// Without `keep`, the choice is left out.
+async fn publish(server: &Server, root: &Device, song: &Value, keep: Option<bool>) -> Value {
+    let mut release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"], "make_smaller": true,
         "tracks": [{"upload_id": song["id"], "disc": 1, "number": 1, "title": "Loud", "artists": ["Noise"]}]});
+    if let Some(keep) = keep {
+        release["keep_originals"] = keep.into();
+    }
     let (status, album) = server
         .call("POST", "/releases", &root.access, release)
         .await;
     assert_eq!(status, 200, "{album}");
+    album
+}
+
+/// Lets both workers run until `done`.
+async fn shrink<F: Future<Output = bool>>(server: &Server, done: impl Fn() -> F) {
+    let state = &server.state;
+    tokio::select! {
+        () = state.small.work(&state.library, &server.db) => panic!("the worker stopped"),
+        () = work(server, done) => {}
+    }
+}
+
+/// What happened to the only original
+async fn original(server: &Server) -> String {
+    sqlx::query_scalar("SELECT original FROM audio_files")
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+}
+
+/// The keys of the original and its smaller copy
+fn keys(bytes: &[u8]) -> [String; 2] {
+    let hash = hex(&Sha256::digest(bytes));
+    [key(&hash, "flac"), key(&hash, "opus")]
+}
+
+async fn audio(server: &Server, root: &Device, album: &Value) -> Value {
+    let id = album["release"]["id"].as_str().unwrap();
+    server.get(root, &format!("/releases/{id}")).await["tracks"][0]["audio"].clone()
+}
+
+#[tokio::test]
+async fn both_files_move_if_originals_are_kept() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let remote = Remote::new().await;
+    let (server, root) = remote.start().await;
+    let bytes = noise(&ffmpeg);
+    let song = upload(&server, &root, &bytes).await;
+    assert_eq!(song["original_optional"], true, "{song}");
+    // Older web apps do not say anything, and promise that originals stay.
+    let album = publish(&server, &root, &song, None).await;
 
     let state = &server.state;
-    let _ = tokio::time::timeout(
-        Duration::from_millis(300),
-        state
-            .library
-            .bucket
-            .as_ref()
-            .unwrap()
-            .work(&state.library, &server.db, true),
-    )
-    .await;
+    let bucket = state.library.bucket.as_ref().unwrap();
+    let alone = bucket.work(&state.library, &server.db, true);
+    let _ = tokio::time::timeout(Duration::from_millis(300), alone).await;
     assert_eq!(moved(&server).await, 0, "waits for the smaller copy");
 
-    // Both at once: the first wakes the second.
-    let ready = async || server.get(&root, "/small-files").await["ready"] == 1;
-    let both = async || {
-        work(&server, async || {
-            ready().await && moved(&server).await == 1 && server.files("music").is_empty()
-        })
-        .await
+    // The first worker wakes the second.
+    let empty = async || {
+        moved(&server).await == 1
+            && server.files("music").is_empty()
+            && server.files("small").is_empty()
     };
-    tokio::select! {
-        () = state.small.work(&state.library, &server.db) => panic!("the worker stopped"),
-        () = both() => {}
-    }
+    shrink(&server, empty).await;
+    assert_eq!(original(&server).await, "keep");
+    let found = audio(&server, &root, &album).await;
+    assert_eq!(found["format"], "flac");
+    let [large, small] = keys(&bytes);
+    let size = remote.storage.size(&small).await.unwrap();
+    assert_eq!(found["small_size"].as_u64(), size);
+    assert_eq!(
+        remote.storage.size(&large).await.unwrap(),
+        Some(bytes.len() as u64)
+    );
+    let token = server.media_token(&root).await;
+    let id = found["id"].as_str().unwrap();
+    let address = format!("/api/v1/media/small/{id}?token={token}");
+    let reply = server.raw("GET", &address, &[], Body::empty()).await;
+    assert_eq!(reply.status(), 307);
+    let link = reply.headers()[header::LOCATION].to_str().unwrap();
+    let reply = reqwest::get(link).await.unwrap();
+    assert_eq!(reply.headers()["content-type"], "audio/ogg");
+    assert!(reply.bytes().await.unwrap().starts_with(b"OggS"));
 
-    // Lost, so it is made again from the original in the bucket.
-    std::fs::remove_file(&server.files("small")[0]).unwrap();
-    tokio::select! {
-        () = state.small.work(&state.library, &server.db) => panic!("the worker stopped"),
-        () = async {
-            while server.files("small").len() != 1 || !ready().await {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        } => {}
-        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow"),
-    }
+    // As if it was never made: this uses the original in the bucket.
+    let again = "UPDATE small_files SET state = 'waiting', size = NULL, in_bucket = 0";
+    sqlx::query(again).execute(&server.db).await.unwrap();
+    remote.storage.delete(&small).await.unwrap();
+    shrink(&server, async || {
+        remote.storage.size(&small).await.unwrap() == size && server.files("small").is_empty()
+    })
+    .await;
     assert!(server.files("music").is_empty());
 
     // Damaged in the bucket: given up, so that it does not hold up the others.
     let Some(fake) = &remote.fake else { return };
-    for (_, bytes) in fake.files.lock().unwrap().values_mut() {
+    fake.files.lock().unwrap().retain(|_, (_, bytes)| {
+        let keep = !bytes.starts_with(b"OggS");
         *bytes = Bytes::from_static(b"damaged");
+        keep
+    });
+    sqlx::query(again).execute(&server.db).await.unwrap();
+    shrink(&server, async || {
+        server.get(&root, "/small-files").await["failed"] == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_smaller_copy_is_kept() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let remote = Remote::new().await;
+    let (server, root) = remote.start().await;
+    let bytes = noise(&ffmpeg);
+    let [large, small] = keys(&bytes);
+    let song = upload(&server, &root, &bytes).await;
+    let album = publish(&server, &root, &song, Some(false)).await;
+    let early = backup::create(server.data.path()).await.unwrap();
+    assert_eq!(play(&server, &root, &album, 0).await.0, 200);
+    assert_eq!(audio(&server, &root, &album).await["format"], "flac");
+
+    let done = async || original(&server).await == "gone" && server.files("music").is_empty();
+    shrink(&server, done).await;
+    assert!(server.files("small").is_empty());
+    assert_eq!(remote.storage.size(&large).await.unwrap(), None);
+    let size = remote.storage.size(&small).await.unwrap();
+    let found = audio(&server, &root, &album).await;
+    assert_eq!(found["size"].as_u64(), size, "{found}");
+    assert_eq!(
+        (&found["format"], &found["small_size"], &found["bit_depth"]),
+        (&json!("opus"), &Value::Null, &Value::Null)
+    );
+    let songs = server.get(&root, "/search?q=Loud").await;
+    assert_eq!(songs["songs"][0]["audio"], found);
+    let (status, link) = play(&server, &root, &album, 0).await;
+    assert_eq!(status, 307);
+    let reply = reqwest::get(&link).await.unwrap();
+    assert!(reply.bytes().await.unwrap().starts_with(b"OggS"));
+
+    // The same original is recognised, although it is not stored any more.
+    let again = upload(&server, &root, &bytes).await;
+    assert_eq!(again["existing"]["title"], "Loud", "{again}");
+    assert_eq!(again["original_optional"], false);
+    assert!(server.files("music").is_empty());
+
+    // A backup from before that finds the smaller copy.
+    let Server { data, db, .. } = server;
+    db.close().await;
+    let name = early.to_str().unwrap();
+    let restored = backup::restore(data.path(), name, Some(&remote.storage));
+    assert!(restored.await.unwrap().missing.is_empty());
+    let server = remote.open(data).await;
+    let (_, body) = server.login("root", PASSWORD).await;
+    let root = device(&body);
+    assert_eq!(original(&server).await, "drop");
+    let done = async || original(&server).await == "gone";
+    shrink(&server, done).await;
+    assert_eq!(audio(&server, &root, &album).await, found);
+    assert_eq!(play(&server, &root, &album, 0).await.0, 307);
+
+    // Without the bucket, the smaller copy has to be here.
+    let Server { data, db, .. } = server;
+    db.close().await;
+    let config = Config::from_lookup(|key| {
+        (key == "CANTUS_DATA_DIR").then(|| data.path().to_str().unwrap().into())
+    })
+    .unwrap();
+    assert!(server::build(&config).await.is_err());
+    let path = data.path().join(&small);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let copy = reqwest::get(&link).await.unwrap().bytes().await.unwrap();
+    std::fs::write(&path, &copy).unwrap();
+    let server = Server::open(data).await;
+    assert_eq!(play(&server, &root, &album, 0).await.0, 200);
+    server.db.close().await;
+
+    // With it again, the copy moves back, and goes with its song.
+    let server = remote.open(server.data).await;
+    shrink(&server, async || server.files("small").is_empty()).await;
+    assert_eq!(play(&server, &root, &album, 0).await.0, 307);
+    assert_eq!(server.delete(&root, &album).await, 204);
+    server.empty_trash().await;
+    work(&server, async || {
+        remote.storage.size(&small).await.unwrap().is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn originals_stay_without_a_smaller_copy() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let remote = Remote::new().await;
+    let (server, root) = remote.start().await;
+    let bytes = noise(&ffmpeg);
+    let [large, small] = keys(&bytes);
+    let song = upload(&server, &root, &bytes).await;
+    let album = publish(&server, &root, &song, Some(false)).await;
+    assert_eq!(original(&server).await, "drop");
+
+    // Stopped before it was made
+    let stop = server.call("DELETE", "/small-files", &root.access, Value::Null);
+    assert_eq!(stop.await.0, 204);
+    assert_eq!(original(&server).await, "keep");
+
+    // The bucket loses the copy at the last moment.
+    for sql in [
+        "INSERT INTO small_files (audio_file_id, state, size, in_bucket)
+         SELECT id, 'ready', 1000, 1 FROM audio_files",
+        "UPDATE audio_files SET original = 'drop'",
+    ] {
+        sqlx::query(sql).execute(&server.db).await.unwrap();
     }
-    std::fs::remove_file(&server.files("small")[0]).unwrap();
-    tokio::select! {
-        () = state.small.work(&state.library, &server.db) => panic!("the worker stopped"),
-        () = async {
-            while server.get(&root, "/small-files").await["failed"] != 1 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        } => {}
-        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("too slow"),
-    }
+    work(&server, async || moved(&server).await == 1).await;
+    assert_eq!(original(&server).await, "keep");
+    assert_eq!(remote.storage.size(&small).await.unwrap(), None);
+    assert!(remote.storage.size(&large).await.unwrap().is_some());
+    assert_eq!(audio(&server, &root, &album).await["format"], "flac");
+
+    // Part of it cannot be read, which ffmpeg only mentions.
+    let mut damaged = noise(&ffmpeg);
+    let middle = damaged.len() / 2;
+    damaged[middle..middle + 100].fill(0);
+    let [large, small] = keys(&damaged);
+    let song = upload(&server, &root, &damaged).await;
+    publish(&server, &root, &song, Some(false)).await;
+    shrink(&server, async || moved(&server).await == 2).await;
+    assert!(remote.storage.size(&small).await.unwrap().is_some());
+    assert!(remote.storage.size(&large).await.unwrap().is_some());
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM audio_files WHERE original = 'keep'")
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, 2);
 }

@@ -100,8 +100,9 @@ rsync -av --exclude '/cantus.*' --exclude /uploads root@VPS:/srv/cantus/ cantus-
 This copies the nightly databases first and then all covers and music, so every
 database finds its files. After the first time it only copies what is new. It
 never deletes anything on your PC. The backup contains password hashes and all
-of the music, so keep it private. To save space, add `--exclude /small`: the
-server makes missing smaller files again when it starts.
+of the music, so keep it private. To save space, add `--exclude /small`, but only
+if you never used a bucket: the server makes missing smaller files again when it
+starts, as long as it has the originals.
 
 To make a copy of the database at any time:
 
@@ -158,10 +159,18 @@ Caddy updates separately: `docker compose pull caddy`, then
 
 ## Music in a bucket
 
-The original music files can be in a bucket at any provider with an
-S3-compatible interface, such as Backblaze B2 or Cloudflare R2. The database,
-covers and smaller copies stay on the VPS. This helps if the disk is too small
-for the music.
+The music can be in a bucket at any provider with an S3-compatible interface,
+such as Backblaze B2 or Cloudflare R2. The database and covers stay on the VPS,
+which then needs little disk space: choose one for its processor, because it
+converts music to Opus.
+
+**With a bucket, only the Opus version of new large files is kept**: of FLAC,
+anything above 256 kbps and anything from 15 MB, if it saves at least a fifth.
+Whoever uploads can tick "Also keep the originals", which is off by default.
+Deleted originals cannot be brought back, so keep your own copy of them. Smaller
+MP3 and M4A files are stored as they are, because converting them again would
+only make them worse. Songs from before you set up the bucket keep their
+originals. iPhones and Macs need iOS 18.4 or Safari 18.4 to play Opus files.
 
 1. Create a **private** bucket that only this server uses, and a key that may
    list, read, write and delete files in this bucket only.
@@ -176,31 +185,41 @@ for the music.
    and region; for R2, the region is `auto`. Then run
    `docker compose up -d --no-build`.
 
-New songs still go to the VPS first, which checks them. Once published, and
-after their smaller copy is made, they move to the bucket in the background, as
-do all songs that are already there. A file is only deleted from the VPS when the
+New songs still go to the VPS first, which checks and converts them. Then they
+move to the bucket in the background, as do all songs that are already there. A file is only deleted from the VPS when the
 bucket has it. While the bucket cannot be reached, songs stay on the VPS and
 the server tries again every five minutes. Problems are in
 `docker compose logs server`.
 
-To play an original, devices are sent to an address at the provider that works
-for 12 to 24 hours, even if the person signs out in the meantime. Smaller copies
-still come from the VPS.
+To play a song, devices are sent to an address at the provider that works for 12
+to 24 hours, even if the person signs out in the meantime.
 
-**Backups:** the `rsync` command above no longer finds the music. Copy the bucket
-too, for example with [rclone](https://rclone.org/s3/) on your **PC**:
+**Backups:** the nightly copies of the database also go to the bucket, in the
+folder `backups`, which keeps the newest 14. They contain password hashes, so keep
+the bucket private. If a copy fails, the server tries again every five minutes and
+says so in its log.
+
+Covers are only on the VPS, and the bucket holds the only copy of the music. So keep using the `rsync` command above, and copy the bucket too, for
+example with [rclone](https://rclone.org/s3/) on your **PC**:
 
 ```sh
-rclone copy my-bucket:my-cantus-music/music cantus-backup/music
+rclone copy my-bucket:my-cantus-music cantus-backup --include '/music/**' --include '/small/**'
 ```
 
-On a new machine, use the same variables in `.env`. Restoring a backup looks for
-music in the bucket as well.
+If the VPS is lost, follow "On a new machine" above and use the same variables in
+`.env`. If the bucket has a newer database than your PC, get it before copying
+everything to the VPS:
+
+```sh
+rclone copy my-bucket:my-cantus-music/backups cantus-backup/backups
+```
+
+Restoring a backup looks for music in the bucket as well.
 
 **To stop using the bucket**, or to go back to a version of Cantus without this
-feature, stop the server and copy the bucket's `music` folder into
-`/srv/cantus/music`. Then run `chown -R 10001:10001 /srv/cantus/music`, remove the
-variables and start again. Without the files, the server refuses to start.
+feature, stop the server and copy the bucket's `music` and `small` folders into
+`/srv/cantus`. Then run `chown -R 10001:10001 /srv/cantus`, remove the variables
+and start again. Without the files, the server refuses to start.
 
 ## Web app on another host
 

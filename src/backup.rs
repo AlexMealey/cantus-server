@@ -21,10 +21,10 @@ use crate::{
     s3::Storage,
 };
 
-const NIGHTLY: &str = "cantus-";
+pub const NIGHTLY: &str = "cantus-";
 const BEFORE_UPDATE: &str = "before-update-";
 const BEFORE_RESTORE: &str = "before-restore-";
-const KEEP_NIGHTLY: usize = 14;
+pub const KEEP_NIGHTLY: usize = 14;
 const KEEP_BEFORE_UPDATE: usize = 3;
 /// Hour of the day (UTC) after which a new nightly copy is made.
 const NIGHT: i64 = 3;
@@ -75,6 +75,10 @@ impl Backups {
     pub fn latest_nightly(&self) -> io::Result<Option<Backup>> {
         let mut all = self.list()?.into_iter();
         Ok(all.find(|backup| backup.name.starts_with(NIGHTLY)))
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
     }
 
     /// Makes today's copy if it is due. Called every hour, so that a server
@@ -316,7 +320,8 @@ async fn prepare(
         }
     }
 
-    let mut files: Vec<(String, String, String)> = Vec::new();
+    // Of songs whose original is not kept, one of two files is enough.
+    let mut files: Vec<(String, String, String, bool)> = Vec::new();
     let (mut accounts, mut songs) = (0, 0);
     if has_table(db, "users").await? {
         accounts = sqlx::query_scalar("SELECT count(*) FROM users")
@@ -327,22 +332,36 @@ async fn prepare(
         songs = sqlx::query_scalar("SELECT count(*) FROM recordings")
             .fetch_one(&mut *db)
             .await?;
-        files = sqlx::query_as(
-            "SELECT 'music', sha256, format FROM audio_files
-             UNION ALL SELECT 'images', id, format FROM images",
+        let optional: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('audio_files') WHERE name = 'original')",
         )
+        .fetch_one(&mut *db)
+        .await?;
+        files = sqlx::query_as(if optional {
+            "SELECT 'music', sha256, format, original <> 'keep' FROM audio_files
+             UNION ALL SELECT 'images', id, format, 0 FROM images"
+        } else {
+            "SELECT 'music', sha256, format, 0 FROM audio_files
+             UNION ALL SELECT 'images', id, format, 0 FROM images"
+        })
         .fetch_all(&mut *db)
         .await?;
     }
     let (mut missing, mut elsewhere) = (Vec::new(), Vec::new());
-    for (folder, hash, format) in files {
+    for (folder, hash, format, optional) in files {
         let path = crate::library::stored_path(data_dir, &folder, &hash, &format);
-        if path.is_file() {
+        let small = crate::library::stored_path(data_dir, "small", &hash, "opus");
+        if path.is_file() || optional && small.is_file() {
             continue;
         }
         match bucket {
-            Some(bucket) if folder == "music" => elsewhere
-                .push(async move { (bucket.size(&bucket::key(&hash, &format)).await, path) }),
+            Some(bucket) if folder == "music" => elsewhere.push(async move {
+                let mut size = bucket.size(&bucket::key(&hash, &format)).await;
+                if optional && matches!(size, Ok(None)) {
+                    size = bucket.size(&bucket::key(&hash, "opus")).await;
+                }
+                (size, path)
+            }),
             _ => missing.push(path),
         }
     }

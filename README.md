@@ -32,7 +32,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
 | `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
 | `CANTUS_FFMPEG` | `ffmpeg` | The program that makes smaller files |
-| `CANTUS_S3_ENDPOINT`, `CANTUS_S3_REGION`, `CANTUS_S3_BUCKET`, `CANTUS_S3_ACCESS_KEY`, `CANTUS_S3_SECRET_KEY` | none | A bucket for the original music files. Set all or none |
+| `CANTUS_S3_ENDPOINT`, `CANTUS_S3_REGION`, `CANTUS_S3_BUCKET`, `CANTUS_S3_ACCESS_KEY`, `CANTUS_S3_SECRET_KEY` | none | A bucket for the music. Set all or none |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
 | `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL`, `CANTUS_LASTFM_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
@@ -64,8 +64,8 @@ Large files can get a smaller copy for streaming (Opus, 160 kbps) in `small/`:
 FLAC, anything above 256 kbps and anything from 15 MB, if it saves at least a
 fifth. Whoever uploads an album decides, and administrators can have copies made
 of the rest of the library. `src/library/small.rs` runs ffmpeg for one song at a
-time, on one thread, with the lowest priority and at most 8 times as fast as
-listening. The list survives restarts. Missing copies are made again at the next
+time, on one thread, with the lowest priority and, without a bucket, at most 8
+times as fast as listening. The list survives restarts. Missing copies are made again at the next
 start, so backups can leave them out.
 
 The image builds a small ffmpeg from Debian's source, with only the parts this
@@ -73,10 +73,14 @@ needs. After changing the ffmpeg command, test with that one too: copy
 `/usr/local/bin/ffmpeg` out of the image and set `CANTUS_FFMPEG` to its path for
 `cargo test`, next to `CANTUS_TEST_FFMPEG`.
 
-With the `CANTUS_S3_` variables, originals move to a bucket in the background
-(`src/library/bucket.rs`) once they are published and no smaller copy has to be
-made from them. `/media/audio` then redirects to a signed address there. Files have the same names as in
-the data directory. `tests/bucket.rs` uses an imitation of S3; its first lines
+With the `CANTUS_S3_` variables, music moves to a bucket in the background
+(`src/library/bucket.rs`) once it is published. Of large files, only the smaller
+copy is stored, unless the uploader also wants to keep the original
+(`keep_originals`; if a client does not say, they are kept). An original is
+deleted when the bucket has the copy, and never if converting it had any problem;
+`/media/audio` then has the smaller copy too. Both addresses redirect to a signed
+one at the bucket. Files have the same names as in the data directory, and
+smaller copies are named after their original, so that older databases find them. `tests/bucket.rs` uses an imitation of S3; its first lines
 explain how to test with a real one. See
 [deploy/README.md](deploy/README.md#music-in-a-bucket) for setting it up.
 
@@ -123,8 +127,10 @@ cantus-server restore <name>  # go back to one, with the server stopped
 Music and covers are not in these copies. Copy `backups/`, `images/` and
 `music/` to another machine; the files have no readable names without the
 database. Deleted music stays on disk longer than the nightly copies do, unless
-someone chooses "Free space" in the history. If originals are in a bucket, copy
-that too.
+someone chooses "Free space" in the history.
+
+If there is a bucket, the nightly copies also go to `backups/` in it, which keeps
+the newest 14. The originals are there too, but covers are not.
 
 ## Playlists
 

@@ -71,7 +71,9 @@ async fn publish(server: &Server, root: &Device, uploads: &[Value], smaller: boo
         })
         .collect();
     let release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"],
-        "tracks": tracks, "make_smaller": smaller});
+        "tracks": tracks, "make_smaller": smaller,
+        // Only counts with a bucket
+        "keep_originals": false});
     let (status, album) = server
         .call("POST", "/releases", &root.access, release)
         .await;
@@ -122,6 +124,7 @@ async fn copies_are_made_of_every_format_and_streamed() {
     }
     for (upload, offered) in uploads.iter().zip([true, true, false, true, false]) {
         assert_eq!(upload["smaller_size"].is_i64(), offered, "{upload}");
+        assert_eq!(upload["original_optional"], false, "{upload}");
     }
     let originals = server.files("music");
     let before: Vec<_> = originals

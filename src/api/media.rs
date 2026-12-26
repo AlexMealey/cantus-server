@@ -85,7 +85,7 @@ async fn serve(path: PathBuf, mime: &'static str, request: Request) -> Result<Re
 /// Stream a song
 ///
 /// Supports byte ranges. The file may be at another address, which works for
-/// 12 to 24 hours.
+/// 12 to 24 hours. If only the smaller copy was kept, this is that one.
 #[utoipa::path(
     get, path = "/media/audio/{id}", operation_id = "getAudio", tag = "media",
     params(("id" = String, Path), Access),
@@ -103,35 +103,52 @@ pub async fn audio(
     request: Request,
 ) -> Result<Response, ApiError> {
     authorize(&state, &access).await?;
-    let (sha256, format, moved): (String, String, bool) =
-        sqlx::query_as("SELECT sha256, format, in_bucket FROM audio_files WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-    let path = state.library.audio_path(&sha256, &format);
+    let (sha256, format, moved): (String, String, bool) = sqlx::query_as(
+        "SELECT sha256, iif(original = 'gone', 'opus', format),
+            iif(original = 'gone', small_files.in_bucket, audio_files.in_bucket)
+         FROM audio_files LEFT JOIN small_files ON audio_file_id = id
+         WHERE id = ? AND (original <> 'gone' OR state = 'ready')",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    song(&state, &sha256, &format, moved, request).await
+}
+
+/// Sends a file, or the address of one that moved to the bucket.
+async fn song(
+    state: &AppState,
+    sha256: &str,
+    format: &str,
+    moved: bool,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let path = state.library.audio_path(sha256, format);
     if let Some(bucket) = &state.library.bucket
         // It may have moved just now, or since the backup that this database comes from.
         && (moved || !path.is_file())
     {
         let mode = request.headers().get("sec-fetch-mode");
         let cors = mode.is_some_and(|mode| mode == "cors");
-        let key = bucket::key(&sha256, &format);
+        let key = bucket::key(sha256, format);
         let link = bucket.storage.link(&key, now(), cors);
         return Ok(Redirect::temporary(&link).into_response());
     }
-    serve(path, mime(&format), request).await
+    serve(path, mime(format), request).await
 }
 
 /// Stream the smaller copy of a song
 ///
-/// Only for songs with a `small_size`. Supports byte ranges.
+/// Only for songs that have one. Supports byte ranges. The file may be at another
+/// address, which works for 12 to 24 hours.
 #[utoipa::path(
     get, path = "/media/small/{id}", operation_id = "getSmallAudio", tag = "media",
     params(("id" = String, Path, description = "The same as for the original"), Access),
     responses(
         (status = 200, description = "The whole file", content_type = "audio/ogg"),
         (status = 206, description = "The requested range", content_type = "audio/ogg"),
+        (status = 307, description = "`Location` holds the address of the file"),
         (status = "4XX", body = ErrorBody, description = "Invalid token or no such file"),
     )
 )]
@@ -142,15 +159,15 @@ pub async fn small(
     request: Request,
 ) -> Result<Response, ApiError> {
     authorize(&state, &access).await?;
-    let sha256: String = sqlx::query_scalar(
-        "SELECT sha256 FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
+    let (sha256, moved): (String, bool) = sqlx::query_as(
+        "SELECT sha256, small_files.in_bucket FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
          WHERE audio_file_id = ? AND state = 'ready'",
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound)?;
-    serve(state.library.small_path(&sha256), "audio/ogg", request).await
+    song(&state, &sha256, "opus", moved, request).await
 }
 
 /// Get a cover image

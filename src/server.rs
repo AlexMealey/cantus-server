@@ -177,7 +177,10 @@ pub async fn run(
     let moving = tokio::spawn(async move {
         if let Some(bucket) = &state.library.bucket {
             let shrinking = state.small.available;
-            bucket.work(&state.library, &state.db, shrinking).await;
+            tokio::join!(
+                bucket.work(&state.library, &state.db, shrinking),
+                bucket.copy_backups(&state.backups),
+            );
         }
     });
     let state = app.state;

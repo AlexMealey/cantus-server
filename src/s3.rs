@@ -89,7 +89,7 @@ impl Storage {
 
     /// The size of a file, or `None` if there is no such file.
     pub async fn size(&self, key: &str) -> anyhow::Result<Option<u64>> {
-        let request = self.request(Method::HEAD, key, &hash(b""));
+        let request = self.request(Method::HEAD, &self.path(key), "", &hash(b""));
         let response = send(request, PATIENCE).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -100,9 +100,28 @@ impl Storage {
         Ok(Some(size.context("the bucket did not tell a file's size")?))
     }
 
+    /// The keys that start with `prefix`, at most 1000. They must not need
+    /// escaping in XML.
+    pub async fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        let path = format!("/{}", self.settings.bucket);
+        let query = format!("list-type=2&prefix={}", escape(prefix));
+        let request = self.request(Method::GET, &path, &query, &hash(b""));
+        let response = check(send(request, PATIENCE).await?).await?;
+        let body = tokio::time::timeout(PATIENCE, response.text()).await;
+        let body = body.context("the bucket is too slow")?;
+        let body = body.map_err(|error| error.without_url())?;
+        ensure!(
+            body.contains("<ListBucketResult"),
+            "the bucket did not send a list"
+        );
+        let keys = body.split("<Key>").skip(1);
+        let keys = keys.filter_map(|rest| Some(rest.split_once("</Key>")?.0.to_owned()));
+        Ok(keys.collect())
+    }
+
     /// Succeeds if there is no such file.
     pub async fn delete(&self, key: &str) -> anyhow::Result<()> {
-        let request = self.request(Method::DELETE, key, &hash(b""));
+        let request = self.request(Method::DELETE, &self.path(key), "", &hash(b""));
         let response = send(request, PATIENCE).await?;
         if response.status() != StatusCode::NOT_FOUND {
             check(response).await?;
@@ -127,7 +146,7 @@ impl Storage {
             Ok::<_, std::io::Error>((length > 0).then_some((chunk, file)))
         });
         let request = self
-            .request(Method::PUT, key, sha256)
+            .request(Method::PUT, &self.path(key), "", sha256)
             .header(header::CONTENT_LENGTH, size)
             .header(header::CONTENT_TYPE, mime)
             .header(
@@ -143,7 +162,7 @@ impl Storage {
 
     /// Writes a file to `path`.
     pub async fn get(&self, key: &str, path: &Path, sha256: &str) -> anyhow::Result<Fetched> {
-        let request = self.request(Method::GET, key, &hash(b""));
+        let request = self.request(Method::GET, &self.path(key), "", &hash(b""));
         let response = send(request, PATIENCE).await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(Fetched::Missing);
@@ -174,10 +193,16 @@ impl Storage {
         format!("/{}/{key}", self.settings.bucket)
     }
 
-    fn request(&self, method: Method, key: &str, payload: &str) -> reqwest::RequestBuilder {
+    /// `query` is escaped and in alphabetical order.
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &str,
+        payload: &str,
+    ) -> reqwest::RequestBuilder {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let time = stamp(now.map_or(0, |time| time.as_secs() as i64));
-        let path = self.path(key);
         let headers = [
             ("host", self.host.as_str()),
             ("x-amz-content-sha256", payload),
@@ -185,9 +210,10 @@ impl Storage {
         ];
         let authorization =
             self.settings
-                .authorization(method.as_str(), &path, &headers, payload, &time);
+                .authorization(method.as_str(), path, query, &headers, payload, &time);
         let mut url = self.settings.endpoint.clone();
-        url.set_path(&path);
+        url.set_path(path);
+        url.set_query((!query.is_empty()).then_some(query));
         self.client
             .request(method, url)
             .header("x-amz-content-sha256", payload)
@@ -266,6 +292,7 @@ impl Settings {
         &self,
         method: &str,
         path: &str,
+        query: &str,
         headers: &[(&str, &str)],
         payload: &str,
         time: &str,
@@ -275,7 +302,7 @@ impl Settings {
             self.access_key,
             self.scope(time),
             names(headers),
-            self.sign(method, path, "", headers, payload, time)
+            self.sign(method, path, query, headers, payload, time)
         )
     }
 

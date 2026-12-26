@@ -18,7 +18,8 @@ use crate::s3::Fetched;
 /// Bytes in a millisecond of a copy, at 160 kbps
 pub const BYTES_PER_MS: i64 = 20;
 const BITRATE: &str = "160k";
-/// Times faster than listening. Keeps the disk free for people.
+/// Times faster than listening. Keeps the disk free for people, unless they
+/// listen from a bucket.
 const SPEED: &str = "8";
 /// Looks again after this long, for example because there was no space.
 const PAUSE: Duration = Duration::from_secs(60 * 60);
@@ -27,10 +28,6 @@ const PAUSE: Duration = Duration::from_secs(60 * 60);
 /// least a fifth of it can be saved.
 pub const WORTHWHILE: &str = "(audio_files.format = 'flac' OR audio_files.bitrate > 256
     OR audio_files.size >= 15000000) AND audio_files.size >= audio_files.duration_ms * 25";
-
-/// Selects the size of the finished copy of an audio file.
-pub const SIZE: &str =
-    "(SELECT small_files.size FROM small_files WHERE small_files.audio_file_id = audio_files.id)";
 
 pub struct Smaller {
     ffmpeg: String,
@@ -49,7 +46,12 @@ struct Job {
 }
 
 enum Outcome {
-    Ready(i64),
+    Ready {
+        size: i64,
+        clean: bool,
+    },
+    /// The bucket has it, but the database comes from an older backup.
+    Moved(i64),
     /// Trying again would not help.
     Failed(String),
 }
@@ -122,7 +124,7 @@ impl Smaller {
         // Songs in the trash wait until someone brings them back.
         let job: Option<(String, String, String, i64, i64, i64, bool)> = sqlx::query_as(
             "SELECT audio_files.id, sha256, format, audio_files.size, duration_ms, channels,
-                in_bucket
+                audio_files.in_bucket
              FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
              WHERE state = 'waiting' AND audio_file_id IN (SELECT audio_file_id FROM recordings)
              ORDER BY requested_at, small_files.rowid LIMIT 1",
@@ -181,7 +183,16 @@ impl Smaller {
             let found = match &library.bucket {
                 Some(bucket) => {
                     let key = bucket::key(&job.sha256, &job.format);
-                    bucket.storage.get(&key, fetched, &job.sha256).await?
+                    let found = bucket.storage.get(&key, fetched, &job.sha256).await?;
+                    if found == Fetched::Missing
+                        && let Some(size) = bucket
+                            .storage
+                            .size(&bucket::key(&job.sha256, "opus"))
+                            .await?
+                    {
+                        return Ok(Outcome::Moved(size as i64));
+                    }
+                    found
                 }
                 None => Fetched::Missing,
             };
@@ -207,7 +218,12 @@ impl Smaller {
         };
         command
             .args(["-v", "error", "-protocol_whitelist", "file"])
-            .args(["-readrate", SPEED, "-threads", "1", "-f", format, "-i"])
+            .args(if library.bucket.is_none() {
+                &["-readrate", SPEED][..]
+            } else {
+                &[]
+            })
+            .args(["-threads", "1", "-f", format, "-i"])
             .arg(address(&original))
             .args([
                 "-map",
@@ -247,7 +263,9 @@ impl Smaller {
         if size >= job.size {
             return Ok(Outcome::Failed("The copy is not smaller.".into()));
         }
-        Ok(Outcome::Ready(size))
+        // ffmpeg skips what it cannot read. Then the original must not be deleted.
+        let clean = output.stderr.is_empty();
+        Ok(Outcome::Ready { size, clean })
     }
 }
 
@@ -288,22 +306,35 @@ async fn finish(
 ) -> anyhow::Result<()> {
     // So that a clean-up does not remove the original in between.
     let _files = library.files.lock().await;
-    let (state, size, error) = match outcome {
-        Outcome::Ready(size) => ("ready", Some(size), None),
-        Outcome::Failed(reason) => ("failed", None, Some(reason)),
+    let clean = !matches!(outcome, Outcome::Ready { clean: false, .. });
+    let (state, size, moved, error) = match outcome {
+        Outcome::Ready { size, .. } => ("ready", Some(size), false, None),
+        Outcome::Moved(size) => ("ready", Some(size), true, None),
+        Outcome::Failed(reason) => ("failed", None, false, Some(reason)),
     };
     let mut db = db.begin_with("BEGIN IMMEDIATE").await?;
     let updated = sqlx::query(
-        "UPDATE small_files SET state = ?, size = ?, error = ?
+        "UPDATE small_files SET state = ?, size = ?, in_bucket = ?, error = ?
          WHERE audio_file_id = ? AND state = 'waiting'",
     )
     .bind(state)
     .bind(size)
+    .bind(moved)
     .bind(error)
     .bind(&job.id)
     .execute(&mut *db)
     .await?;
     if size.is_none() {
+        // The original is all there is.
+        keep_originals(&mut db).await?;
+    }
+    if !clean {
+        sqlx::query("UPDATE audio_files SET original = 'keep' WHERE id = ? AND original = 'drop'")
+            .bind(&job.id)
+            .execute(&mut *db)
+            .await?;
+    }
+    if size.is_none() || moved {
         db.commit().await?;
         return Ok(());
     }
@@ -331,13 +362,21 @@ async fn tidy(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
     }
     let ready: Vec<(String, String)> = sqlx::query_as(
         "SELECT audio_file_id, sha256 FROM small_files
-         JOIN audio_files ON audio_files.id = audio_file_id WHERE state = 'ready'",
+         JOIN audio_files ON audio_files.id = audio_file_id
+         WHERE state = 'ready' AND small_files.in_bucket = 0",
     )
     .fetch_all(db)
     .await?;
     for (id, sha256) in ready {
         match fs::metadata(library.small_path(&sha256)).await {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // It may have moved since the backup that this database comes from.
+                if let Some(bucket) = &library.bucket
+                    && let key = bucket::key(&sha256, "opus")
+                    && bucket.storage.size(&key).await?.is_some()
+                {
+                    continue;
+                }
                 sqlx::query(
                     "UPDATE small_files SET state = 'waiting', size = NULL WHERE audio_file_id = ?",
                 )
@@ -351,8 +390,24 @@ async fn tidy(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Puts a new album's large songs on the list.
-pub async fn request_release(db: &mut SqliteConnection, release_id: &str) -> sqlx::Result<()> {
+/// For originals that will not get a smaller copy after all.
+pub async fn keep_originals(db: &mut SqliteConnection) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE audio_files SET original = 'keep' WHERE original = 'drop' AND id NOT IN
+            (SELECT audio_file_id FROM small_files WHERE state <> 'failed')",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Puts a new album's large songs on the list. `keep` says what happens to the
+/// originals of songs that were not in the library before.
+pub async fn request_release(
+    db: &mut SqliteConnection,
+    release_id: &str,
+    keep: bool,
+) -> sqlx::Result<()> {
     let sql = format!(
         "INSERT INTO small_files (audio_file_id)
          SELECT DISTINCT audio_files.id FROM release_tracks
@@ -363,8 +418,20 @@ pub async fn request_release(db: &mut SqliteConnection, release_id: &str) -> sql
     );
     sqlx::query(AssertSqlSafe(sql))
         .bind(release_id)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
+    sqlx::query(
+        "UPDATE audio_files SET original = ?1
+         WHERE original <> 'gone' AND in_bucket = 0
+            AND id IN (SELECT audio_file_id FROM small_files WHERE state = 'waiting')
+            AND id IN (SELECT audio_file_id FROM recordings
+                JOIN release_tracks ON recording_id = recordings.id
+                GROUP BY recordings.id HAVING min(release_id) = ?2 AND max(release_id) = ?2)",
+    )
+    .bind(if keep { "keep" } else { "drop" })
+    .bind(release_id)
+    .execute(db)
+    .await?;
     Ok(())
 }
 
