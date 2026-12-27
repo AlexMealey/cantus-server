@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Once a month, for Debian's security updates
+    - cron: "17 4 1 * *"
 
 permissions:
   contents: read
@@ -29,24 +33,13 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
-  docker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: cantus-server
-      - name: Wait for the container to become healthy
-        run: |
-          docker run --detach --name cantus cantus-server
-          for _ in $(seq 30); do
-            status=$(docker inspect --format '{{.State.Health.Status}}' cantus)
-            [ "$status" = healthy ] && exit 0
-            sleep 1
-          done
-          docker logs cantus
-          exit 1
+  image:
+    needs: check
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      server-ref: ${{ github.sha }}
+      push: ${{ github.event_name != 'pull_request' }}
+      fresh: ${{ github.event_name == 'schedule' }}

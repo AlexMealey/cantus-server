@@ -239,7 +239,8 @@ endpoint by itself:
 It checks the key. Then it asks for the folder of the database and covers:
 `/srv/cantus`, unless you enter another one. That folder is outside of the
 container, so it survives updates. The script saves everything in `deploy/.env`,
-builds the image, starts the container and shows the setup token. Run it again to
+downloads the image that GitHub built, starts the container and shows the setup
+token. If there is no image for these commits, it builds one. Run it again to
 change the storage. It uses `sudo` to create that folder if you are not root, and
 you need to be allowed to use Docker.
 
@@ -247,8 +248,8 @@ If the repositories are private, GitHub asks for a username and a
 [token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token)
 that may read them, instead of a password.
 
-**Building needs a few GB of memory.** For a smaller VPS, build on your own
-computer, in the folder that contains both repositories, and copy the image. For
+**Building needs a few GB of memory**, which only matters if the image cannot be
+downloaded, such as on an ARM VPS. For a smaller VPS, build on your own computer, in the folder that contains both repositories, and copy the image. For
 an ARM VPS, add `--platform linux/arm64` to the first command.
 
 ```sh
@@ -301,12 +302,18 @@ reachable. Without Docker, the server also listens on `127.0.0.1:9097`, which
 
 ### Updating
 
-In the folder with both repositories:
+On the VPS, in the folder with both repositories:
 
 ```sh
-git -C cantus-server pull && git -C cantus-web pull
-cd cantus-server/deploy && docker compose up -d --build
+cantus-server/deploy/update.sh
 ```
+
+It gets the newest commits, downloads the image that GitHub built from them, and
+restarts Cantus. Right after a push, it waits until GitHub is done. If the new
+version does not start, it returns to the old one, unless the
+[database may have changed](deploy/README.md#going-back-to-the-old-version).
+
+With `--build` it builds the image on the VPS instead. That takes minutes.
 
 The bucket has the only copy of the music, so
 [copy it to another place](deploy/README.md#music-in-a-bucket) regularly, and the

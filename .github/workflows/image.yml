@@ -1,0 +1,86 @@
+# Builds the image with the server and the web app, and publishes it for
+# deploy/update.sh. cantus-web uses this workflow too.
+name: Image
+
+on:
+  workflow_call:
+    inputs:
+      server-ref:
+        description: Commit of cantus-server
+        type: string
+        default: main
+      web-ref:
+        description: Commit of cantus-web
+        type: string
+        default: main
+      push:
+        description: Publish it, instead of only testing it
+        type: boolean
+        default: false
+      fresh:
+        description: Build everything anew, for Debian's security updates
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/cantus-server
+          ref: ${{ inputs.server-ref }}
+          path: cantus-server
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/cantus-web
+          ref: ${{ inputs.web-ref }}
+          path: cantus-web
+      - name: Name the image after both commits
+        id: name
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          server=$(git -C cantus-server rev-parse HEAD)
+          web=$(git -C cantus-web rev-parse HEAD)
+          {
+            echo "image=ghcr.io/${OWNER,,}/cantus"
+            echo "revision=${server:0:12}-${web:0:12}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - if: inputs.push
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: cantus-server
+          target: full
+          build-contexts: web-source=cantus-web
+          build-args: CANTUS_REVISION=${{ steps.name.outputs.revision }}
+          load: true
+          pull: true
+          no-cache: ${{ inputs.fresh }}
+          tags: cantus-server
+          cache-from: type=registry,ref=${{ steps.name.outputs.image }}:buildcache
+          cache-to: ${{ inputs.push && format('type=registry,ref={0}:buildcache,mode=max,ignore-error=true', steps.name.outputs.image) || '' }}
+      - name: Wait for the container to become healthy
+        run: |
+          docker run --detach --name cantus cantus-server
+          for _ in $(seq 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' cantus)
+            [ "$status" = healthy ] && exit 0
+            sleep 1
+          done
+          docker logs cantus
+          exit 1
+      - name: Publish
+        if: inputs.push
+        env:
+          TARGET: ${{ steps.name.outputs.image }}:${{ steps.name.outputs.revision }}
+        run: |
+          docker tag cantus-server "$TARGET"
+          docker push "$TARGET"

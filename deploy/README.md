@@ -137,21 +137,34 @@ before you need it.
 
 ## 7. Updating
 
-First keep the old version within reach:
+Behind nginx, from clones of both repositories, [`update.sh`](../README.md#updating)
+does all of this. Otherwise, first keep the old version within reach:
 
 ```sh
 docker tag cantus-server cantus-server:previous
 ```
 
 Then repeat step 3 and run `docker compose up -d --no-build` in `/opt/cantus`.
+### Going back to the old version
+
 If an update changes the database, the server first saves it as
-`before-update-….db`. To return to the old version, restore that file as
-described above, but before starting again run
-`docker tag cantus-server:previous cantus-server`.
+`before-update-….db`. The old version cannot use the changed database, so restore
+that file too. In the folder with `.env`:
+
+```sh
+docker compose stop server
+docker tag cantus-server:previous cantus-server
+docker compose run --rm server restore                       # lists the backups
+docker compose run --rm server restore before-update-….db    # only if there is a new one
+docker compose up -d --no-build
+```
+
+### Security updates
 
 Docker reuses earlier results, including Debian's packages and ffmpeg. Every
 month or so, build with `docker build --pull --no-cache -t cantus-server
-cantus-server` in step 3 to get their security updates.
+cantus-server` in step 3 to get their security updates. GitHub does this by itself on
+the first of each month for the image that `update.sh` downloads.
 
 Caddy updates separately: `docker compose pull caddy`, then
 `docker compose up -d --no-build`.
@@ -271,3 +284,21 @@ The web app can also be on a static host such as Cloudflare Pages. Give the
 server its own domain, for example `api.music.example`, leave `CANTUS_WEB_PATH`
 empty and set `CANTUS_CORS_ORIGINS` to the web app's address. People then enter
 the server's address once, or use an invite link, which contains it.
+
+## Images from GitHub
+
+After each push to `main` in either repository, GitHub tests it, builds the image, and
+publishes it as `ghcr.io/alexmealey/cantus`. Its tag names the commits of both
+repositories. This needs some settings on GitHub, once:
+
+1. Merge to `main` in `cantus-server`, and wait until its CI is done. That creates the
+   package `cantus`, under Packages in your profile.
+2. In the package's settings, make it **public**. Otherwise the VPS cannot download it.
+3. There, under **Manage Actions access**, add `cantus-web` with the role **Write**.
+   Before that, its CI cannot publish an image. Run it again if it failed.
+
+GitHub turns off the monthly build in a repository without commits for 60 days. The
+Actions page has a button to turn it on again.
+
+For a fork, set `CANTUS_IMAGE=ghcr.io/YOUR-NAME/cantus` when running `update.sh`, and
+change the owner in the CI of `cantus-web`.
