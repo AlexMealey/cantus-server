@@ -30,18 +30,25 @@ use crate::{
 type Reply<T> = Result<Json<T>, ApiError>;
 
 const CONTACT: &str = "lookup_contact";
+/// Only there while lookups are on
+const ENABLED: &str = "lookup_enabled";
 
-const LASTFM_KEY: &str = "lastfm_key";
-
+/// Whom the services can contact. Nothing while lookups are off.
 pub async fn saved_contact(state: &AppState) -> sqlx::Result<Option<String>> {
-    setting(state, CONTACT).await
+    let settings = load_settings(state).await?;
+    Ok(settings.contact.filter(|_| settings.enabled))
 }
 
-async fn setting(state: &AppState, key: &str) -> sqlx::Result<Option<String>> {
-    sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&state.db)
-        .await
+async fn load_settings(state: &AppState) -> sqlx::Result<LookupSettings> {
+    let (enabled, contact) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM settings WHERE key = ?),
+            (SELECT value FROM settings WHERE key = ?)",
+    )
+    .bind(ENABLED)
+    .bind(CONTACT)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(LookupSettings { enabled, contact })
 }
 
 /// Checks the permission and returns whom the services can contact.
@@ -54,8 +61,9 @@ pub async fn contact(state: &AppState, user: &CurrentUser) -> Result<String, Api
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct LookupSettings {
+    enabled: bool,
     /// Email or web address that MusicBrainz, the Cover Art Archive and LRCLIB
-    /// receive with every request. Lookups are off without one.
+    /// receive with every request. Lookups cannot be on without one.
     contact: Option<String>,
 }
 
@@ -89,8 +97,7 @@ pub async fn get_settings(
     user: CurrentUser,
 ) -> Reply<LookupSettings> {
     user.require_admin()?;
-    let contact = saved_contact(&state).await?;
-    Ok(Json(LookupSettings { contact }))
+    Ok(Json(load_settings(&state).await?))
 }
 
 /// Turn online lookups on or off
@@ -110,13 +117,6 @@ pub async fn set_settings(
 ) -> Reply<LookupSettings> {
     user.require_admin()?;
     let contact = input.contact.as_deref().map(str::trim).unwrap_or_default();
-    if contact.is_empty() {
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(CONTACT)
-            .execute(&state.db)
-            .await?;
-        return Ok(Json(LookupSettings { contact: None }));
-    }
     // It becomes part of a request header.
     let safe = contact.len() <= 200
         && contact
@@ -126,21 +126,31 @@ pub async fn set_settings(
     let email = contact
         .split_once('@')
         .is_some_and(|(name, host)| !name.is_empty() && host.contains('.'));
-    if !safe || !(web || email) {
+    let missing = contact.is_empty() && !input.enabled;
+    if !missing && !(safe && (web || email)) {
         return Err(ApiError::invalid(
             "Enter an email address or a web address.",
         ));
     }
-    sqlx::query(
-        "INSERT INTO settings VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value",
-    )
-    .bind(CONTACT)
-    .bind(contact)
-    .execute(&state.db)
-    .await?;
-    Ok(Json(LookupSettings {
-        contact: Some(contact.to_owned()),
-    }))
+    let mut db = state.db.begin().await?;
+    let values = [
+        (CONTACT, (!contact.is_empty()).then_some(contact)),
+        (ENABLED, input.enabled.then_some("true")),
+    ];
+    for (key, value) in values {
+        match value {
+            Some(value) => sqlx::query(
+                "INSERT INTO settings VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value",
+            )
+            .bind(key)
+            .bind(value),
+            None => sqlx::query("DELETE FROM settings WHERE key = ?").bind(key),
+        }
+        .execute(&mut *db)
+        .await?;
+    }
+    db.commit().await?;
+    Ok(Json(load_settings(&state).await?))
 }
 
 // What MusicBrainz and LRCLIB send, as far as it is used.
@@ -161,7 +171,7 @@ struct Tagged {
     genres: Vec<Counted>,
 }
 
-/// A genre of MusicBrainz or a tag of Last.fm, with how many people agree
+/// A genre, with how many people agree
 #[derive(Clone, Serialize, Deserialize)]
 struct Counted {
     name: String,
@@ -660,6 +670,42 @@ fn preference(place: &MbAppearance) -> i64 {
     }
 }
 
+/// The song that fits best, and whether it is certainly the same. Its best album comes first.
+async fn best_song(
+    state: &AppState,
+    mine: &MySong,
+    contact: &str,
+) -> Result<Option<(bool, MbRecording)>, ApiError> {
+    let fields = [
+        field("recording", &mine.title),
+        field("artist", &mine.artist),
+    ];
+    let [Some(title), Some(artist)] = fields else {
+        return Ok(None);
+    };
+    let query = format!("{title} AND {artist}");
+    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
+    let lookup = &state.lookup;
+    let url = lookup.musicbrainz.url(&["recording", ""], &params);
+    let found: Option<MbRecordings> = lookup.json(&lookup.musicbrainz, url, contact).await?;
+    let mut candidates: Vec<_> = found
+        .into_iter()
+        .flat_map(|found| found.recordings)
+        .filter_map(|song| {
+            let credits = &song.artist_credit;
+            let (same, alike) = compare((&mine.title, &mine.artist), (&song.title, credits));
+            let length = same_length(mine.duration_ms, song.length);
+            (same || alike && length && song.score >= 90).then_some((same && length, song))
+        })
+        .collect();
+    candidates.sort_by_key(|(sure, _)| !sure);
+    let Some((confident, mut song)) = candidates.into_iter().next() else {
+        return Ok(None);
+    };
+    song.releases.sort_by_key(preference);
+    Ok(Some((confident, song)))
+}
+
 /// Find a song on MusicBrainz that has no album
 #[utoipa::path(
     get, path = "/lookup/match-song", operation_id = "matchSong", tag = "lookup",
@@ -676,37 +722,12 @@ pub async fn match_song(
     Query(mine): Query<MySong>,
 ) -> Reply<SongMatch> {
     let contact = contact(&state, &user).await?;
-    let nothing = SongMatch {
-        confident: false,
-        song: None,
+    let Some((confident, song)) = best_song(&state, &mine, &contact).await? else {
+        return Ok(Json(SongMatch {
+            confident: false,
+            song: None,
+        }));
     };
-    let fields = [
-        field("recording", &mine.title),
-        field("artist", &mine.artist),
-    ];
-    let [Some(title), Some(artist)] = fields else {
-        return Ok(Json(nothing));
-    };
-    let query = format!("{title} AND {artist}");
-    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
-    let lookup = &state.lookup;
-    let url = lookup.musicbrainz.url(&["recording", ""], &params);
-    let found: Option<MbRecordings> = lookup.json(&lookup.musicbrainz, url, &contact).await?;
-    let mut candidates: Vec<_> = found
-        .into_iter()
-        .flat_map(|found| found.recordings)
-        .filter_map(|song| {
-            let credits = &song.artist_credit;
-            let (same, alike) = compare((&mine.title, &mine.artist), (&song.title, credits));
-            let length = same_length(mine.duration_ms, song.length);
-            (same || alike && length && song.score >= 90).then_some((same && length, song))
-        })
-        .collect();
-    candidates.sort_by_key(|(sure, _)| !sure);
-    let Some((confident, mut song)) = candidates.into_iter().next() else {
-        return Ok(Json(nothing));
-    };
-    song.releases.sort_by_key(preference);
     let cover = song.releases.first().map(|place| CoverSource {
         id: place.id.clone(),
         group_id: place
@@ -1030,12 +1051,10 @@ pub async fn find_exact_lyrics(
 pub struct FoundTag {
     name: String,
     kind: TagKind,
-    /// `musicbrainz` or `lastfm`
-    source: &'static str,
 }
 
 impl From<FoundTag> for NewTag {
-    fn from(FoundTag { name, kind, .. }: FoundTag) -> Self {
+    fn from(FoundTag { name, kind }: FoundTag) -> Self {
         Self { name, kind }
     }
 }
@@ -1057,7 +1076,6 @@ fn genres(release: &MbRelease) -> Vec<FoundTag> {
     let found = found.into_iter().take(5).map(|genre| FoundTag {
         name: genre.name,
         kind: TagKind::Genre,
-        source: "musicbrainz",
     });
     found.collect()
 }
@@ -1075,6 +1093,28 @@ pub async fn album_genres(
     Ok(sure.map_or(vec![], |(release, _)| genres(&release)))
 }
 
+/// Genres of the album that a song is on, or nothing if MusicBrainz does not know it for certain.
+async fn song_genres(
+    state: &AppState,
+    song: &MySong,
+    contact: &str,
+) -> Result<Vec<FoundTag>, ApiError> {
+    let found = best_song(state, song, contact).await?;
+    let place = found
+        .filter(|(sure, _)| *sure)
+        .and_then(|(_, song)| song.releases.into_iter().next())
+        // Compilations have genres of their own.
+        .filter(|place| preference(place) < 3);
+    let Some(id) = place.and_then(|place| place.id.parse().ok()) else {
+        return Ok(vec![]);
+    };
+    match load(state, id, contact).await {
+        Ok(release) => Ok(genres(&release)),
+        Err(ApiError::NotFound) => Ok(vec![]),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct TagQuery {
@@ -1082,79 +1122,10 @@ pub struct TagQuery {
     album: Option<String>,
     /// Number of songs on the album
     tracks: Option<i64>,
-    /// For tags of one song
+    /// For tags of one song, instead of an album
     title: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct TopTags {
-    toptags: Option<TopTagList>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct TopTagList {
-    #[serde(default)]
-    tag: Vec<Counted>,
-}
-
-/// Asks Last.fm. Replies are only shown, or kept in memory for a day.
-async fn lastfm<T: Serialize + serde::de::DeserializeOwned>(
-    state: &AppState,
-    key: &str,
-    contact: &str,
-    params: &[(&str, &str)],
-) -> Result<Option<T>, ApiError> {
-    let service = &state.lookup.lastfm;
-    let common = [("api_key", key), ("format", "json"), ("autocorrect", "1")];
-    let url = service.url(&[""], &[params, &common].concat());
-    state.lookup.json(service, url, contact).await
-}
-
-async fn lastfm_tags(
-    state: &AppState,
-    contact: &str,
-    query: &TagQuery,
-) -> Result<Vec<FoundTag>, ApiError> {
-    let Some(key) = setting(state, LASTFM_KEY).await? else {
-        return Ok(vec![]);
-    };
-    let mut found: Vec<Counted> = vec![];
-    let mut add = |reply: Option<TopTags>| {
-        let tags = reply.and_then(|reply| reply.toptags);
-        found.extend(tags.into_iter().flat_map(|tags| tags.tag));
-    };
-    if let Some(title) = &query.title {
-        let params = [
-            ("method", "track.gettoptags"),
-            ("artist", query.artist.as_str()),
-            ("track", title),
-        ];
-        add(lastfm(state, &key, contact, &params).await?);
-    } else if let Some(album) = &query.album {
-        let params = [
-            ("method", "album.gettoptags"),
-            ("artist", query.artist.as_str()),
-            ("album", album),
-        ];
-        add(lastfm(state, &key, contact, &params).await?);
-    }
-    let params = [
-        ("method", "artist.gettoptags"),
-        ("artist", query.artist.as_str()),
-    ];
-    add(lastfm(state, &key, contact, &params).await?);
-    // Counts go up to 100 for the most common tag.
-    let mut seen = HashSet::from([tags::key(&query.artist)]);
-    let artists = seen.clone();
-    let found = found.into_iter().filter_map(|tag| {
-        let kind = tags::sort(&tag.name, &artists)?;
-        (tag.count >= 10 && seen.insert(tags::key(&tag.name))).then_some(FoundTag {
-            name: tag.name,
-            kind,
-            source: "lastfm",
-        })
-    });
-    Ok(found.take(12).collect())
+    /// Of that song
+    duration_ms: Option<i64>,
 }
 
 /// Find tags for an album or a song
@@ -1163,7 +1134,7 @@ async fn lastfm_tags(
     security(("bearer" = [])),
     params(TagQuery),
     responses(
-        (status = 200, body = Vec<FoundTag>, description = "Suggestions from MusicBrainz, and from Last.fm if there is a key"),
+        (status = 200, body = Vec<FoundTag>, description = "Genres from MusicBrainz"),
         (status = "default", body = ErrorBody, description = "Off, busy or not allowed"),
     )
 )]
@@ -1173,149 +1144,27 @@ pub async fn find_tags(
     Query(query): Query<TagQuery>,
 ) -> Reply<Vec<FoundTag>> {
     let contact = contact(&state, &user).await?;
-    let genres = async {
-        match (&query.album, query.tracks) {
-            (Some(album), Some(songs)) => {
-                album_genres(&state, album, &query.artist, songs, &contact).await
-            }
-            _ => Ok(vec![]),
+    let found = match query {
+        TagQuery {
+            title: Some(title),
+            artist,
+            duration_ms,
+            ..
+        } => {
+            let song = MySong {
+                title,
+                artist,
+                duration_ms,
+            };
+            patiently(song_genres(&state, &song, &contact)).await?
         }
+        TagQuery {
+            album: Some(album),
+            tracks: Some(songs),
+            artist,
+            ..
+        } => album_genres(&state, &album, &artist, songs, &contact).await?,
+        _ => vec![],
     };
-    let (genres, tags) = tokio::join!(genres, lastfm_tags(&state, &contact, &query));
-    // One service is better than none.
-    let mut found = match (genres, tags) {
-        (Ok(genres), Ok(tags)) => [genres, tags].concat(),
-        (Ok(found), Err(_)) | (Err(_), Ok(found)) if !found.is_empty() => found,
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-    };
-    let genres: HashSet<String> = sqlx::query_scalar("SELECT key FROM tags WHERE kind = 'genre'")
-        .fetch_all(&state.db)
-        .await?
-        .into_iter()
-        .collect();
-    let mut seen = HashSet::new();
-    found.retain(|tag| seen.insert(tags::key(&tag.name)));
-    for tag in &mut found {
-        if genres.contains(&tags::key(&tag.name)) {
-            tag.kind = TagKind::Genre;
-        }
-    }
     Ok(Json(found))
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct LastfmStatus {
-    /// Whether there is a key. It is never shown again.
-    enabled: bool,
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct LastfmKey {
-    /// Empty removes it
-    key: String,
-}
-
-/// Ask whether Last.fm is set up
-#[utoipa::path(
-    get, path = "/settings/lastfm", operation_id = "getLastfmStatus", tag = "lookup",
-    security(("bearer" = [])),
-    responses(
-        (status = 200, body = LastfmStatus, description = "Status"),
-        (status = 403, body = ErrorBody, description = "Only for administrators"),
-    )
-)]
-pub async fn get_lastfm(State(state): State<AppState>, user: CurrentUser) -> Reply<LastfmStatus> {
-    user.require_admin()?;
-    let enabled = setting(&state, LASTFM_KEY).await?.is_some();
-    Ok(Json(LastfmStatus { enabled }))
-}
-
-/// Set the API key for Last.fm
-#[utoipa::path(
-    put, path = "/settings/lastfm", operation_id = "setLastfmKey", tag = "lookup",
-    security(("bearer" = [])),
-    request_body = LastfmKey,
-    responses(
-        (status = 200, body = LastfmStatus, description = "Saved"),
-        (status = "4XX", body = ErrorBody, description = "Not a key, or not an administrator"),
-    )
-)]
-pub async fn set_lastfm(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Body(input): Body<LastfmKey>,
-) -> Reply<LastfmStatus> {
-    user.require_admin()?;
-    let key = input.key.trim();
-    if key.is_empty() {
-        sqlx::query("DELETE FROM settings WHERE key = ?")
-            .bind(LASTFM_KEY)
-            .execute(&state.db)
-            .await?;
-        return Ok(Json(LastfmStatus { enabled: false }));
-    }
-    if key.len() != 32 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(ApiError::invalid(
-            "A Last.fm API key has 32 letters and digits.",
-        ));
-    }
-    sqlx::query(
-        "INSERT INTO settings VALUES (?, ?) ON CONFLICT DO UPDATE SET value = excluded.value",
-    )
-    .bind(LASTFM_KEY)
-    .bind(key)
-    .execute(&state.db)
-    .await?;
-    Ok(Json(LastfmStatus { enabled: true }))
-}
-
-#[derive(Serialize, Deserialize)]
-struct SimilarReply {
-    similarartists: Option<SimilarList>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SimilarList {
-    #[serde(default)]
-    artist: Vec<Similar>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Similar {
-    name: String,
-    /// From 0 to 1, sent as text
-    #[serde(rename = "match")]
-    alike: serde_json::Value,
-}
-
-/// Artists like this one, by their key in the library. Nothing if Last.fm is off or does not answer.
-pub async fn similar_artists(state: &AppState, artist: &str) -> Vec<(String, f64)> {
-    let ask = async {
-        let (Some(contact), Some(key)) = (
-            saved_contact(state).await?,
-            setting(state, LASTFM_KEY).await?,
-        ) else {
-            return Ok(None);
-        };
-        let params = [
-            ("method", "artist.getsimilar"),
-            ("artist", artist),
-            ("limit", "100"),
-        ];
-        lastfm::<SimilarReply>(state, &key, &contact, &params).await
-    };
-    let found = ask.await.unwrap_or_else(|error| {
-        tracing::debug!(%error, "no similar artists");
-        None
-    });
-    let found = found.and_then(|reply| reply.similarartists);
-    let found = found.into_iter().flat_map(|list| list.artist);
-    let found = found.filter_map(|Similar { name, alike }| {
-        let alike = alike
-            .as_f64()
-            .or_else(|| alike.as_str()?.trim().parse().ok())?;
-        let key = name.split_whitespace().collect::<Vec<_>>().join(" ");
-        Some((key.to_lowercase(), alike.clamp(0.0, 1.0)))
-    });
-    found.collect()
 }

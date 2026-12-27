@@ -34,7 +34,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_FFMPEG` | `ffmpeg` | The program that makes smaller files |
 | `CANTUS_S3_ENDPOINT`, `CANTUS_S3_REGION`, `CANTUS_S3_BUCKET`, `CANTUS_S3_ACCESS_KEY`, `CANTUS_S3_SECRET_KEY` | none | A bucket for the music. Set all or none |
 | `CANTUS_SERVER_NAME` | `Cantus` | Name shown to users |
-| `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL`, `CANTUS_LASTFM_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
+| `CANTUS_MUSICBRAINZ_URL`, `CANTUS_COVER_ART_URL`, `CANTUS_LRCLIB_URL` | the public services | Mirrors to use instead, such as `https://musicbrainz.org/ws/2` |
 | `CANTUS_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) |
 
 Errors have one shape: `{"error": {"code": "not_found", "message": "..."}}`.
@@ -105,9 +105,9 @@ someone with the `merge` permission to decide about.
 ## Online lookups
 
 The server can ask MusicBrainz for album details, the Cover Art Archive for
-covers and LRCLIB for lyrics. These services want to know whom to contact about
-an app's requests, so lookups stay off until an administrator enters an email or
-web address in the settings. From then on, the titles, artists and lengths of
+covers and LRCLIB for lyrics. All of them are public and need no account or API
+key. They want to know whom to contact about an app's requests, so an administrator
+turns lookups on in the server settings with an email or web address. From then on, the titles, artists and lengths of
 **all music that anyone adds** are sent to them, with that address and the
 server's IP address.
 
@@ -144,14 +144,11 @@ moves it there.
 
 ## Tags
 
-Tags are looked up at MusicBrainz. An administrator can also enter a
-[Last.fm API key](https://www.last.fm/api/account/create), which adds suggested
-tags and similar artists. The key is never sent back to browsers. Last.fm's
-replies stay in memory for a day; only tags that a person accepts are stored.
-Read its [terms](https://www.last.fm/api/tos) first.
+Tags are looked up at MusicBrainz, which knows genres of albums. A single song gets
+those of the album it is on. They are only suggestions until a person accepts them.
 
-The settings can also search tags for all untagged songs. That search only uses
-MusicBrainz, takes only confident matches and can be undone as a whole.
+The server settings can also search tags for all untagged songs. That search takes
+only confident matches and can be undone as a whole.
 
 ## Backups
 

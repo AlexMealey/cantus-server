@@ -504,13 +504,13 @@ async fn music_is_looked_up_online_once_allowed() {
         .fails("GET", find, &ben.access, Value::Null, "lookup_disabled")
         .await;
     assert_eq!(server.get(&ben, "/lookup").await["enabled"], false);
-    let contact = json!({"contact": "https://music.example"});
+    let contact = json!({"enabled": true, "contact": "https://music.example"});
     let path = "/settings/lookup";
     server
         .fails("PUT", path, &ben.access, contact.clone(), "forbidden")
         .await;
-    for bad in ["nobody", "a@b.c\r\nx: y", "http://a (b)"] {
-        let bad = json!({"contact": bad});
+    for bad in ["", "nobody", "a@b.c\r\nx: y", "http://a (b)"] {
+        let bad = json!({"enabled": true, "contact": bad});
         server
             .fails("PUT", path, &root.access, bad, "invalid_request")
             .await;
@@ -555,10 +555,18 @@ async fn music_is_looked_up_online_once_allowed() {
     assert_eq!(lyrics[0]["text"], "plain");
     assert_eq!(lyrics[1]["synced"], true);
 
-    server
-        .ok(&root, "PUT", "/settings/lookup", json!({"contact": ""}))
-        .await;
+    // Off keeps the address for the next time.
+    let off = json!({"enabled": false, "contact": "https://music.example"});
+    let path = "/settings/lookup";
+    server.ok(&root, "PUT", path, off.clone()).await;
+    assert_eq!(server.get(&root, path).await, off);
     assert_eq!(server.get(&ben, "/lookup").await["enabled"], false);
+    server
+        .fails("GET", find, &ben.access, Value::Null, "lookup_disabled")
+        .await;
+    let none = json!({"enabled": false, "contact": null});
+    server.ok(&root, "PUT", path, none.clone()).await;
+    assert_eq!(server.get(&root, path).await, none);
 }
 
 #[tokio::test]

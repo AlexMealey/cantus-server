@@ -63,7 +63,7 @@ async fn online() -> (Server, Device, Seen, String) {
 }
 
 async fn contact(server: &Server, root: &Device, contact: &str) {
-    let body = json!({"contact": contact});
+    let body = json!({"enabled": !contact.is_empty(), "contact": contact});
     let set = server.call("PUT", "/settings/lookup", &root.access, body);
     assert_eq!(set.await.0, 200);
 }

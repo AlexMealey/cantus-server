@@ -15,8 +15,6 @@ pub struct Wanted<'a> {
     pub exclude: &'a [String],
     /// Only songs with this tag
     pub tag_id: Option<&'a str>,
-    /// How alike other artists are, from 0 to 1, by `artists.key`
-    pub similar: &'a HashMap<String, f64>,
     pub limit: usize,
     /// Adds any songs if too few are related, so that music can go on
     pub fill: bool,
@@ -81,17 +79,6 @@ pub async fn find(
     .bind(serde_json::json!(artists).to_string())
     .fetch_all(&mut *db)
     .await?);
-
-    if !wanted.similar.is_empty() {
-        add(sqlx::query_as(
-            "SELECT recording_id, max(1.5 * alike.value) FROM recording_credits
-             JOIN artists ON artists.id = artist_id
-             JOIN json_each(?) AS alike ON alike.key = artists.key GROUP BY recording_id",
-        )
-        .bind(serde_json::json!(wanted.similar).to_string())
-        .fetch_all(&mut *db)
-        .await?);
-    }
 
     // Songs that people put on a playlist together. Only playlists this person can see
     // count, or suggestions would tell what is on the others. A long one says less.

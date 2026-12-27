@@ -145,7 +145,7 @@ async fn songs_have_tags_that_can_be_found_and_undone() {
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
-/// Stands in for MusicBrainz and Last.fm.
+/// Stands in for MusicBrainz.
 async fn services(seen: Seen) -> String {
     let app = Router::new().fallback(move |request: Request| {
         let seen = seen.clone();
@@ -154,7 +154,6 @@ async fn services(seen: Seen) -> String {
             seen.lock().unwrap().push(uri.clone());
             let mbid = "e32a3f0b-1c19-3170-bb1c-650893774744";
             let credit = json!([{"name": "Test Artist", "artist": {"genres": [{"name": "noise", "count": 1}]}}]);
-            let tags = |tags: Value| json!({"toptags": {"tag": tags}});
             let reply = if uri.starts_with("/mb/release/?") {
                 json!({"releases": [
                     {"id": mbid, "title": "First Light!", "artist-credit": credit, "track-count": 4},
@@ -162,10 +161,15 @@ async fn services(seen: Seen) -> String {
             } else if uri.starts_with("/mb/release/") {
                 json!({"id": mbid, "title": "First Light", "artist-credit": credit, "release-group":
                     {"id": "g", "genres": [{"name": "ambient", "count": 2}, {"name": "drone", "count": 7}, {"name": "pop", "count": 0}]}})
-            } else if uri.contains("track.gettoptags") {
-                tags(json!([{"name": "melancholy", "count": 100}, {"name": "seen live", "count": 90}]))
-            } else if uri.contains("artist.gettoptags") {
-                tags(json!([{"name": "Test Artist", "count": 100}, {"name": "Drone", "count": 80}, {"name": "rare", "count": 2}]))
+            } else if uri.starts_with("/mb/recording/") {
+                let place = |id: &str, kind: &str| json!({"id": id, "title": "First Light", "release-group":
+                    {"id": "g", "primary-type": "Album", "secondary-types": if kind.is_empty() { json!([]) } else { json!([kind]) }}});
+                let on = match uri.contains("compiled") {
+                    true => json!([place(mbid, "Compilation")]),
+                    false => json!([place("other", "Compilation"), place(mbid, "")]),
+                };
+                let title = if uri.contains("compiled") { "Compiled" } else { "Back" };
+                json!({"recordings": [{"title": title, "score": 100, "length": 200000, "artist-credit": credit, "releases": on}]})
             } else {
                 return StatusCode::NOT_FOUND.into_response();
             };
@@ -184,11 +188,8 @@ async fn tags_are_suggested_and_added_to_the_whole_library() {
     let base = services(seen.clone()).await;
     let (server, root) = Server::new().await;
     server.db.close().await;
-    let (mb, fm) = (format!("{base}/mb"), format!("{base}/fm/2.0/"));
-    let settings = [
-        ("CANTUS_MUSICBRAINZ_URL", mb.as_str()),
-        ("CANTUS_LASTFM_URL", &fm),
-    ];
+    let mb = format!("{base}/mb");
+    let settings = [("CANTUS_MUSICBRAINZ_URL", mb.as_str())];
     let server = Server::open_with(server.data, &settings).await;
     let ben = server.join(&root, "ben", "contributor").await;
     let (album, songs) = server.album(&ben).await;
@@ -209,48 +210,24 @@ async fn tags_are_suggested_and_added_to_the_whole_library() {
         &server,
         &root,
         "/settings/lookup",
-        json!({"contact": "https://music.example"}),
+        json!({"enabled": true, "contact": "https://music.example"}),
     )
     .await;
 
-    // MusicBrainz alone
+    // An album
     let query = "/lookup/tags?artist=Test%20Artist&album=First%20Light&tracks=3";
     let found = server.get(&ben, query).await;
     assert_eq!(names(&found), ["drone", "ambient"]);
-    assert_eq!(
-        found[0],
-        json!({"name": "drone", "kind": "genre", "source": "musicbrainz"})
-    );
+    assert_eq!(found[0], json!({"name": "drone", "kind": "genre"}));
 
-    // With Last.fm, whose key stays secret
-    let key = "0123456789abcdef0123456789abcdef";
-    let path = "/settings/lastfm";
-    server
-        .fails("PUT", path, &ben.access, json!({"key": key}), "forbidden")
-        .await;
-    server
-        .fails(
-            "PUT",
-            path,
-            &root.access,
-            json!({"key": "x&y"}),
-            "invalid_request",
-        )
-        .await;
-    assert_eq!(
-        put(&server, &root, path, json!({"key": key})).await,
-        json!({"enabled": true})
-    );
-    assert_eq!(server.get(&root, path).await, json!({"enabled": true}));
-    let found = server.get(&ben, &format!("{query}&title=Back")).await;
-    assert_eq!(names(&found), ["drone", "ambient", "melancholy"]);
-    assert_eq!(found[2]["kind"], "mood");
-    assert!(
-        seen.lock()
-            .unwrap()
-            .iter()
-            .any(|uri| uri.starts_with("/fm/2.0/?method=track"))
-    );
+    // One song has those of its album, but not those of a compilation.
+    let song = "/lookup/tags?artist=Test%20Artist&title=";
+    let found = server.get(&ben, &format!("{song}Back")).await;
+    assert_eq!(names(&found), ["drone", "ambient"]);
+    for none in ["Compiled", "Back&duration_ms=90000", "Unknown"] {
+        let found = server.get(&ben, &format!("{song}{none}")).await;
+        assert_eq!(found, json!([]), "{none}");
+    }
 
     // Everything without tags. A song that has some keeps them.
     let song = format!("/recordings/{}", songs[0]);

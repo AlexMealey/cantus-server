@@ -79,7 +79,7 @@ async fn online() -> (Server, Device, Seen, String) {
     let base = services(seen.clone()).await;
     let (server, root) = Server::new().await;
     let server = restart(server, &base).await;
-    let contact = json!({"contact": "https://music.example"});
+    let contact = json!({"enabled": true, "contact": "https://music.example"});
     let (status, _) = server
         .call("PUT", "/settings/lookup", &root.access, contact)
         .await;
@@ -304,7 +304,7 @@ async fn the_search_for_lyrics_waits_and_stops() {
     working.abort();
 
     // Nothing is looked for while lookups are off.
-    let off = json!({"contact": ""});
+    let off = json!({"enabled": false, "contact": null});
     server
         .call("PUT", "/settings/lookup", &root.access, off)
         .await;

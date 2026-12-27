@@ -1582,16 +1582,26 @@
           {
             "name": "title",
             "in": "query",
-            "description": "For tags of one song",
+            "description": "For tags of one song, instead of an album",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "duration_ms",
+            "in": "query",
+            "description": "Of that song",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
             }
           }
         ],
         "responses": {
           "200": {
-            "description": "Suggestions from MusicBrainz, and from Last.fm if there is a key",
+            "description": "Genres from MusicBrainz",
             "content": {
               "application/json": {
                 "schema": {
@@ -3460,86 +3470,6 @@
         ]
       }
     },
-    "/api/v1/settings/lastfm": {
-      "get": {
-        "tags": [
-          "lookup"
-        ],
-        "summary": "Ask whether Last.fm is set up",
-        "operationId": "getLastfmStatus",
-        "responses": {
-          "200": {
-            "description": "Status",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LastfmStatus"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only for administrators",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      },
-      "put": {
-        "tags": [
-          "lookup"
-        ],
-        "summary": "Set the API key for Last.fm",
-        "operationId": "setLastfmKey",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/LastfmKey"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Saved",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/LastfmStatus"
-                }
-              }
-            }
-          },
-          "4XX": {
-            "description": "Not a key, or not an administrator",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ]
-      }
-    },
     "/api/v1/settings/lookup": {
       "get": {
         "tags": [
@@ -5304,8 +5234,7 @@
         "type": "object",
         "required": [
           "name",
-          "kind",
-          "source"
+          "kind"
         ],
         "properties": {
           "kind": {
@@ -5313,10 +5242,6 @@
           },
           "name": {
             "type": "string"
-          },
-          "source": {
-            "type": "string",
-            "description": "`musicbrainz` or `lastfm`"
           }
         }
       },
@@ -5527,30 +5452,6 @@
           }
         }
       },
-      "LastfmKey": {
-        "type": "object",
-        "required": [
-          "key"
-        ],
-        "properties": {
-          "key": {
-            "type": "string",
-            "description": "Empty removes it"
-          }
-        }
-      },
-      "LastfmStatus": {
-        "type": "object",
-        "required": [
-          "enabled"
-        ],
-        "properties": {
-          "enabled": {
-            "type": "boolean",
-            "description": "Whether there is a key. It is never shown again."
-          }
-        }
-      },
       "LinkInfo": {
         "oneOf": [
           {
@@ -5652,13 +5553,19 @@
       },
       "LookupSettings": {
         "type": "object",
+        "required": [
+          "enabled"
+        ],
         "properties": {
           "contact": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Email or web address that MusicBrainz, the Cover Art Archive and LRCLIB\nreceive with every request. Lookups are off without one."
+            "description": "Email or web address that MusicBrainz, the Cover Art Archive and LRCLIB\nreceive with every request. Lookups cannot be on without one."
+          },
+          "enabled": {
+            "type": "boolean"
           }
         }
       },

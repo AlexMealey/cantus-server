@@ -195,7 +195,6 @@ pub fn router() -> OpenApiRouter<AppState> {
             artist_fix::stop_fix
         ))
         .routes(routes!(lookup::find_tags))
-        .routes(routes!(lookup::get_lastfm, lookup::set_lastfm))
         .routes(routes!(tags::list_tags))
         .routes(routes!(tags::get_tag))
         .routes(routes!(

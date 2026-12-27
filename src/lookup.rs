@@ -1,6 +1,6 @@
-//! Asks MusicBrainz, the Cover Art Archive, LRCLIB and Last.fm about music. All requests
-//! come from the server, because MusicBrainz allows one per second per address
-//! and wants to know whom to contact about them.
+//! Asks MusicBrainz, the Cover Art Archive and LRCLIB about music. They are public and need
+//! no key. All requests come from the server, because MusicBrainz allows one per second per
+//! address and wants to know whom to contact about them.
 
 use std::{
     collections::HashMap,
@@ -41,10 +41,8 @@ const MAX_REPLY: usize = 8 << 20;
 enum Keep {
     /// In `lookup.db`
     Stored,
-    /// There too if nothing was found, otherwise in memory
+    /// There too if nothing was found, otherwise in memory for a day
     MissingStored,
-    /// In memory for a day, and nowhere else
-    Memory,
 }
 
 /// One external service, asked one thing at a time.
@@ -68,7 +66,6 @@ pub struct Lookup {
     pub musicbrainz: Service,
     pub cover_art: Service,
     pub lrclib: Service,
-    pub lastfm: Service,
     memory: SyncMutex<HashMap<Url, (Instant, Reply)>>,
     /// Separate from the library, so that it is not in every backup
     stored: SqlitePool,
@@ -167,7 +164,6 @@ impl Lookup {
             ),
             // Half of about 90 requests per minute. Found lyrics are stored with the song.
             lrclib: Service::new("LRCLIB", &services.lrclib, 1350, Keep::MissingStored),
-            lastfm: Service::new("Last.fm", &services.lastfm, 300, Keep::Memory),
             memory: Default::default(),
             stored,
         })
@@ -240,9 +236,6 @@ impl Lookup {
                 return Some(reply.clone());
             }
         }
-        if service.keep == Keep::Memory {
-            return None;
-        }
         sqlx::query_scalar("SELECT body FROM replies WHERE url = ? AND forget_at > ?")
             .bind(url.as_str())
             .bind(now())
@@ -256,7 +249,7 @@ impl Lookup {
 
     async fn remember(&self, service: &Service, url: &Url, reply: &Reply) {
         let missing = is_empty(reply);
-        if service.keep == Keep::Memory || service.keep == Keep::MissingStored && !missing {
+        if service.keep == Keep::MissingStored && !missing {
             let mut memory = self.memory.lock().unwrap();
             if memory.len() >= MEMORY_ENTRIES {
                 let oldest = memory.iter().min_by_key(|(_, (stored, _))| *stored);
@@ -405,7 +398,6 @@ mod tests {
             musicbrainz: base.clone(),
             cover_art: base.clone(),
             lrclib: base.clone(),
-            lastfm: base.clone(),
         };
         Lookup::new(&services, folder).await.unwrap()
     }
@@ -459,29 +451,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_survive_a_restart_except_those_of_lastfm() {
+    async fn replies_survive_a_restart_except_found_lyrics() {
         let asked = Arc::new(AtomicUsize::new(0));
         let base = service(asked.clone()).await;
         let folder = tempfile::tempdir().unwrap();
-        for expected in [6, 8] {
+        for expected in [4, 5] {
             let lookup = lookup(&base, folder.path()).await;
-            for service in [&lookup.musicbrainz, &lookup.lrclib, &lookup.lastfm] {
+            for service in [&lookup.musicbrainz, &lookup.lrclib] {
                 for path in ["found", "missing"] {
                     let url = service.url(&[path], &[("from", service.name)]);
                     let _ = lookup.json::<Value>(service, url, "x").await.unwrap();
                 }
             }
-            // The second time: both of Last.fm, and lyrics that were found.
-            assert_eq!(
-                asked.load(Ordering::SeqCst),
-                expected + (expected == 8) as usize
-            );
+            // The second time, only lyrics that were found are asked for again.
+            assert_eq!(asked.load(Ordering::SeqCst), expected);
             let stored: Vec<String> = sqlx::query_scalar("SELECT url FROM replies")
                 .fetch_all(&lookup.stored)
                 .await
                 .unwrap();
             assert_eq!(stored.len(), 3);
-            assert!(!stored.iter().any(|url| url.contains("Last")));
             lookup.stored.close().await;
         }
         // Whatever is in the file, the server starts.

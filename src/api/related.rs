@@ -1,5 +1,3 @@
-use std::{collections::HashMap, time::Duration};
-
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use sqlx::AssertSqlSafe;
@@ -9,7 +7,6 @@ use super::{
     AppState,
     browse::{SONG, Song},
     extract::Body,
-    lookup::similar_artists,
 };
 use crate::{
     auth::session::CurrentUser,
@@ -18,9 +15,6 @@ use crate::{
 };
 
 const MOST_SONGS: usize = 10_000;
-const MOST_ARTISTS: i64 = 5;
-/// How long to wait for Last.fm. A later request has the answers.
-const PATIENCE: Duration = Duration::from_millis(2500);
 
 #[derive(Deserialize, ToSchema)]
 pub struct RelatedQuery {
@@ -58,16 +52,12 @@ pub async fn find_related(
             "Ask for 1 to 50 songs, with at most 10000 others.",
         ));
     }
-    let similar = tokio::time::timeout(PATIENCE, similar(&state, &input.songs)).await;
-    // Without Last.fm, everything else still says enough.
-    let similar = similar.unwrap_or_else(|_| Ok(HashMap::new()))?;
     let mut db = state.db.acquire().await?;
     let wanted = related::Wanted {
         user_id: &user.account.id,
         seeds: &input.songs,
         exclude: &input.exclude,
         tag_id: input.tag_id.as_deref(),
-        similar: &similar,
         limit: input.limit,
         fill: input.fill,
     };
@@ -81,33 +71,4 @@ pub async fn find_related(
     .await?;
     songs.sort_by_key(|song| ids.iter().position(|id| *id == song.recording_id));
     Ok(Json(songs))
-}
-
-/// Artists like the most common ones of these songs
-async fn similar(state: &AppState, songs: &[String]) -> Result<HashMap<String, f64>, ApiError> {
-    let names: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM recording_credits JOIN artists ON artists.id = artist_id
-         WHERE recording_id IN (SELECT value FROM json_each(?))
-         GROUP BY artist_id ORDER BY count(*) DESC, artist_id LIMIT ?",
-    )
-    .bind(serde_json::json!(songs).to_string())
-    .bind(MOST_ARTISTS)
-    .fetch_all(&state.db)
-    .await?;
-    let asked: Vec<_> = names
-        .into_iter()
-        .map(|name| {
-            let state = state.clone();
-            // On its own, so that the answer is kept for the next time if it is slow.
-            tokio::spawn(async move { similar_artists(&state, &name).await })
-        })
-        .collect();
-    let mut found: HashMap<String, f64> = HashMap::new();
-    for answer in asked {
-        for (key, alike) in answer.await.unwrap_or_default() {
-            let best = found.entry(key).or_default();
-            *best = best.max(alike);
-        }
-    }
-    Ok(found)
 }

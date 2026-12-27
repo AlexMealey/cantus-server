@@ -2,7 +2,6 @@
 
 mod common;
 
-use axum::{Json, Router, extract::Request};
 use common::{Device, Server};
 use serde_json::{Value, json};
 
@@ -124,48 +123,6 @@ async fn songs_go_together_by_tags_artists_and_visible_playlists() {
             .fails("POST", "/related", &ben.access, bad, "invalid_request")
             .await;
     }
-}
-
-#[tokio::test]
-async fn lastfm_knows_similar_artists() {
-    let app = Router::new().fallback(|request: Request| async move {
-        assert!(request.uri().to_string().contains("method=artist.getsimilar&artist=Ana"));
-        Json(json!({"similarartists": {"artist": [{"name": "CLEO", "match": "0.9"}, {"name": "Nobody", "match": 1}]}}))
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/2.0/", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    let (server, root) = Server::new().await;
-    server.db.close().await;
-    let server = Server::open_with(server.data, &[("CANTUS_LASTFM_URL", &url)]).await;
-    fill(
-        &server,
-        &root,
-        &[
-            ("seed", "Ana", &[]),
-            ("alike", "Cleo", &[]),
-            ("other", "Dora", &[]),
-        ],
-    )
-    .await;
-    let query = json!({"songs": ["seed"], "limit": 5});
-    assert!(
-        related(&server, &root, query.clone()).await.is_empty(),
-        "it is off"
-    );
-    for (path, body) in [
-        (
-            "/settings/lookup",
-            json!({"contact": "https://music.example"}),
-        ),
-        (
-            "/settings/lastfm",
-            json!({"key": "0123456789abcdef0123456789abcdef"}),
-        ),
-    ] {
-        assert_eq!(server.call("PUT", path, &root.access, body).await.0, 200);
-    }
-    assert_eq!(related(&server, &root, query).await, ["alike"]);
 }
 
 /// Prints how long it takes with many songs: `cargo test --release --test related -- --ignored --nocapture`
