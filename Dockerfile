@@ -1,13 +1,15 @@
 # syntax=docker/dockerfile:1
 FROM rust:1-slim-trixie AS build
 WORKDIR /build
-COPY . .
-# The cache mounts keep compiled dependencies between builds on the same machine.
-# They are not part of the image, so the binary is copied out in the same step.
-# Cargo compares timestamps, so `touch` stops it from reusing an outdated binary.
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
-    find src migrations build.rs -exec touch {} + \
+# The dependencies come first, with an empty program. They are only compiled again if
+# Cargo.toml or Cargo.lock changes, and GitHub's builds can hand them to others.
+COPY Cargo.toml Cargo.lock build.rs ./
+RUN mkdir src migrations && touch src/lib.rs && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked --bin cantus-server
+COPY src src
+COPY migrations migrations
+# Cargo compares timestamps, so `touch` stops it from keeping the empty program.
+RUN find src migrations build.rs -exec touch {} + \
     && cargo build --release --locked --bin cantus-server \
     && install -D target/release/cantus-server /out/cantus-server \
     && mkdir /out/data
@@ -55,13 +57,19 @@ ENTRYPOINT ["cantus-server"]
 FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS web
 RUN npm install --global corepack@latest && corepack enable
 WORKDIR /build
+# Installed again only if one of these changes
+COPY --from=web-source package.json pnpm-lock.yaml .npmrc ./
+RUN pnpm install --frozen-lockfile
 COPY --from=web-source . .
-RUN pnpm install --frozen-lockfile && pnpm build
+RUN pnpm build
 
 # With `--target full`: the server and the web app in one image.
 FROM server AS full
 COPY --from=web /build/build /web
 ENV CANTUS_WEB_DIR=/web
+# The commits of both repositories. deploy/update.sh reads this.
+ARG CANTUS_REVISION=
+LABEL cantus.revision=$CANTUS_REVISION
 
 # Without it: only the server.
 FROM server

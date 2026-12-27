@@ -9,6 +9,11 @@ services:
       target: full
       additional_contexts:
         web-source: ../../cantus-web
+      args:
+        CANTUS_REVISION: ${CANTUS_REVISION:-}
+      # Parts that GitHub has built already, such as ffmpeg and the dependencies
+      cache_from:
+        - type=registry,ref=${CANTUS_IMAGE:-ghcr.io/alexmealey/cantus}:buildcache
     image: cantus-server
     restart: unless-stopped
     environment:

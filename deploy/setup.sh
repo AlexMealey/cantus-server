@@ -2,15 +2,17 @@
 # Asks where the music goes, writes .env, and starts Cantus in one container.
 # Run it again to change the storage: it keeps everything else in .env.
 #
-#   deploy/setup.sh              builds the image from this folder and ../cantus-web
+#   deploy/setup.sh              downloads the image, or builds it if that is not possible
+#   deploy/setup.sh --build      builds the image from this folder and ../cantus-web
 #   deploy/setup.sh --no-build   uses an image that is here already
 set -euo pipefail
 
-build=(--build)
+image=download
 case "${1:-}" in
 	'') ;;
-	--no-build) build=(--no-build) ;;
-	*) echo "Usage: $0 [--no-build]" >&2; exit 2 ;;
+	--build) image=build ;;
+	--no-build) image=here ;;
+	*) echo "Usage: $0 [--build | --no-build]" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -19,7 +21,7 @@ as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi; }
 
 docker compose version >/dev/null 2>&1 || fail 'Install Docker with its Compose plugin first: https://docs.docker.com/engine/install/'
 docker info >/dev/null 2>&1 || fail 'Docker does not answer. Is it running, and may you use it? Otherwise run this as root.'
-if [ "${build[0]}" = --build ]; then
+if [ "$image" != here ]; then
 	[ -f ../Cargo.toml ] || fail 'The source code is not here. Clone cantus-server, or use --no-build.'
 	[ -f ../../cantus-web/package.json ] || fail 'Clone cantus-web next to cantus-server first.'
 fi
@@ -216,7 +218,7 @@ port=${port:-9097}
 old_port=$port
 # With Caddy, the port is not used on this machine. If Cantus runs, it uses it itself.
 if { [ ! -f .env ] || [[ $(saved COMPOSE_FILE) == *nginx* ]]; } &&
-	[ -z "$(docker compose ps --quiet --status running 2>/dev/null)" ]; then
+	[ -z "$(docker compose ps --quiet --status running --status restarting 2>/dev/null)" ]; then
 	while in_use "$port"; do
 		echo "Something else uses port $port."
 		ask port 'Port for Cantus' 9191
@@ -267,6 +269,16 @@ if [[ $data == /* ]] && { [ ! -d "$data" ] || [ "$(stat -c %u "$data")" != 10001
 	as_root chown 10001:10001 "$data"
 fi
 
+build=(--no-build)
+if [ "$image" = build ]; then
+	build=(--build)
+elif [ "$image" = download ] && [ "$(saved COMPOSE_FILE)" != compose.nginx.yaml ]; then
+	# The image that GitHub builds is not meant for use with Caddy.
+	build=(--build)
+elif [ "$image" = download ] && ! ./update.sh --image-only; then
+	echo 'Building it here instead. The first time takes several minutes.'
+	build=(--build)
+fi
 if ! docker compose up -d --wait "${build[@]}"; then
 	docker compose logs --tail 20 server >&2 || true
 	fail 'Cantus did not start.'
