@@ -89,6 +89,10 @@ smaller copies are named after their original, so that older databases find them
 explain how to test with a real one. See
 [deploy/README.md](deploy/README.md#music-in-a-bucket) for setting it up.
 
+While someone listens to a file, it is neither moved nor deleted: players give up
+if a different file answers in the middle of a song. It stays for the song's length
+and an hour after a player last asked for it.
+
 Every edit, merge and deletion can be undone for 30 days. The files it needs
 stay on disk until then, or until someone chooses "Free space" in the history.
 Triggers in the database record how to reverse each change; a table that

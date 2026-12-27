@@ -129,6 +129,13 @@ impl Smaller {
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep(PAUSE) => {}
             }
+            // Those that someone listened to the last time
+            if let Err(error) = drop_originals(library, db).await {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "cannot delete replaced originals"
+                );
+            }
         }
     }
 
@@ -400,6 +407,10 @@ async fn drop_originals(library: &Library, db: &SqlitePool) -> anyhow::Result<()
     .fetch_all(db)
     .await?;
     for (id, sha256, format, size) in files {
+        // Someone listens to it. It goes at a later round.
+        if library.is_playing(&library.audio_path(&sha256, &format)) {
+            continue;
+        }
         let copy = fs::metadata(library.small_path(&sha256)).await;
         if !copy.is_ok_and(|copy| copy.len() == size as u64) {
             tracing::error!(sha256, "a smaller file is missing, so its original stays");
