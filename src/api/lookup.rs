@@ -747,6 +747,28 @@ pub async fn match_song(
     }))
 }
 
+/// Whom MusicBrainz credits for songs with a title like this, one list for each song
+pub async fn credited_artists(
+    state: &AppState,
+    title: &str,
+    artists: &str,
+    contact: &str,
+) -> Result<Vec<Vec<String>>, ApiError> {
+    let fields = [field("recording", title), field("artist", artists)];
+    let [Some(title_field), Some(artist_field)] = fields else {
+        return Ok(vec![]);
+    };
+    let query = format!("{title_field} AND {artist_field}");
+    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
+    let lookup = &state.lookup;
+    let url = lookup.musicbrainz.url(&["recording", ""], &params);
+    let found: Option<MbRecordings> = lookup.json(&lookup.musicbrainz, url, contact).await?;
+    let songs = found.into_iter().flat_map(|found| found.recordings);
+    let title = plain(title);
+    let songs = songs.filter(|song| similar(&title, &plain(&song.title)));
+    Ok(songs.map(|song| names(song.artist_credit)).collect())
+}
+
 #[derive(Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct CoverQuery {

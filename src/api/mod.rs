@@ -1,3 +1,4 @@
+mod artist_fix;
 mod auth;
 mod browse;
 mod changes;
@@ -40,6 +41,7 @@ pub struct AppState {
     pub parties: Arc<Parties>,
     pub tagging: Arc<tagging::Tagging>,
     pub lyrics: Arc<lyrics::Finder>,
+    pub artists: Arc<artist_fix::Fixer>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
     /// Whether to believe the proxy's `X-Forwarded-For` header.
@@ -72,6 +74,11 @@ impl AppState {
     /// Finds lyrics for songs on the list, for as long as the server runs.
     pub async fn find_lyrics(&self) {
         lyrics::work(self).await;
+    }
+
+    /// Takes joint artist names on the list apart, for as long as the server runs.
+    pub async fn fix_artists(&self) {
+        artist_fix::work(self).await;
     }
 
     pub async fn clean_up(&self) {
@@ -181,6 +188,11 @@ pub fn router() -> OpenApiRouter<AppState> {
             lyrics::get_search,
             lyrics::start_search,
             lyrics::stop_search
+        ))
+        .routes(routes!(
+            artist_fix::get_fix,
+            artist_fix::start_fix,
+            artist_fix::stop_fix
         ))
         .routes(routes!(lookup::find_tags))
         .routes(routes!(lookup::get_lastfm, lookup::set_lastfm))

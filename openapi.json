@@ -9,6 +9,104 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/artist-fix": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Get the progress of fixing artist names",
+        "operationId": "getArtistFix",
+        "responses": {
+          "200": {
+            "description": "The current or last one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtistFix"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Take apart names that stand for several artists",
+        "description": "Continues in the background. Everything it changes can be undone at once.",
+        "operationId": "startArtistFix",
+        "responses": {
+          "200": {
+            "description": "Started, or running already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtistFix"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Lookups are off, or needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Stop fixing artist names",
+        "operationId": "stopArtistFix",
+        "responses": {
+          "204": {
+            "description": "Stopped. What was changed stays"
+          },
+          "403": {
+            "description": "Needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/artists": {
       "get": {
         "tags": [
@@ -4376,6 +4474,41 @@
           }
         }
       },
+      "ArtistFix": {
+        "type": "object",
+        "required": [
+          "running",
+          "done",
+          "total",
+          "fixed"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names looked up so far"
+          },
+          "fixed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Names that were taken apart"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is waiting"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ArtistMatch": {
         "type": "object",
         "required": [
@@ -4582,7 +4715,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`edit_album`, `delete_album`, `merge_albums`, `edit_artist`,\n`merge_artists`, `merge_songs`, `edit_song`, `edit_lyrics` or `find_tags`"
+            "description": "`edit_album`, `delete_album`, `merge_albums`, `edit_artist`,\n`merge_artists`, `merge_songs`, `edit_song`, `edit_lyrics`,\n`find_tags`, `find_lyrics` or `fix_artists`"
           },
           "summary": {
             "type": "string",

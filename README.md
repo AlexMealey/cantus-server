@@ -127,6 +127,13 @@ A song has main artists and guests ("Tristam feat. Braken"). It is on the page o
 each of them. Albums list only main artists. `POST /artists/match` says which
 names probably mean artists that the library already has.
 
+Joint names such as "Ana & Ben" that are in the library can be taken apart with a
+button above the list of artists (`src/api/artist_fix.rs`, needs `edit_any`). They
+are looked up in the background, one after another, by how MusicBrainz credits up to
+three of their songs. A name that it lists as one artist stays. If it does not know
+the songs, a name is split only if all its artists are in the library. The history
+can undo all of it at once.
+
 A song without an album is stored as a hidden release (`releases.loose`) with a
 cover and year of its own. It is in no list of albums. Combining it into an album
 moves it there.
