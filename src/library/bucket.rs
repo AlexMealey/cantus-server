@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{SqliteExecutor, SqlitePool};
 use tokio::{fs, sync::Notify};
 
-use super::{Library, folder, hex, mime};
+use super::{Library, folder, hex, mime, remove, small};
 use crate::{
     backup::{Backups, KEEP_NIGHTLY, NIGHTLY},
     s3::{Settings, Storage},
@@ -233,12 +233,18 @@ impl Bucket {
                 file.set_moved(db, false).await?;
             }
         }
-        let dropped: Vec<(String, String)> =
-            sqlx::query_as("SELECT sha256, format FROM audio_files WHERE original = 'gone'")
-                .fetch_all(db)
-                .await?;
-        for (sha256, format) in dropped {
-            remove(&library.audio_path(&sha256, &format)).await?;
+        for file in small::replaced(library, db).await? {
+            let size = if file.in_bucket {
+                self.storage.size(&key(&file.sha256, "opus")).await?
+            } else {
+                let copy = fs::metadata(library.small_path(&file.sha256)).await;
+                copy.ok().map(|copy| copy.len())
+            };
+            if size == Some(file.size as u64) {
+                remove(&file.path).await?;
+            } else {
+                file.convert_again(db).await?;
+            }
         }
         Ok(())
     }
@@ -437,14 +443,5 @@ fn hash(path: &Path) -> io::Result<String> {
             0 => return Ok(hex(&hasher.finalize())),
             length => hasher.update(&buffer[..length]),
         }
-    }
-}
-
-async fn remove(path: &Path) -> anyhow::Result<()> {
-    match fs::remove_file(path).await {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("cannot remove {}", path.display()))
-        }
-        _ => Ok(()),
     }
 }

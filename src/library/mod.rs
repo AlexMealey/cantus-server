@@ -233,6 +233,15 @@ impl Library {
     }
 }
 
+async fn remove(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub struct WriteGuard(std::sync::Arc<Library>, String);
 
 impl Drop for WriteGuard {

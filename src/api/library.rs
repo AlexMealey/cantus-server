@@ -289,10 +289,13 @@ pub struct NewRelease {
     /// Also make smaller copies of songs with a `smaller_size`, in the background
     #[serde(default)]
     make_smaller: bool,
-    /// If false, the originals of uploads with `original_optional` are deleted once
-    /// their smaller copy is stored. Needs `make_smaller`.
+    /// If false, the FLAC originals of uploads with `original_optional` are deleted
+    /// once their smaller copy is stored. Needs `make_smaller`.
     #[serde(default = "yes")]
-    keep_originals: bool,
+    keep_lossless: bool,
+    /// The same for the originals in other formats
+    #[serde(default = "yes")]
+    keep_lossy: bool,
 }
 
 fn yes() -> bool {
@@ -417,7 +420,10 @@ pub async fn create_release(
     }
     search::index_release(&mut db, &release_id).await?;
     if input.make_smaller && state.small.available {
-        let keep = input.keep_originals || state.library.bucket.is_none();
+        let keep = small::Keep {
+            lossless: input.keep_lossless,
+            lossy: input.keep_lossy,
+        };
         small::request_release(&mut db, &release_id, keep).await?;
     }
     let details = load_release(&mut db, &release_id).await?;

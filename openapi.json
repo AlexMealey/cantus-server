@@ -5045,9 +5045,13 @@
               "tracks"
             ],
             "properties": {
-              "keep_originals": {
+              "keep_lossless": {
                 "type": "boolean",
-                "description": "If false, the originals of uploads with `original_optional` are deleted once\ntheir smaller copy is stored. Needs `make_smaller`."
+                "description": "If false, the FLAC originals of uploads with `original_optional` are deleted\nonce their smaller copy is stored. Needs `make_smaller`."
+              },
+              "keep_lossy": {
+                "type": "boolean",
+                "description": "The same for the originals in other formats"
               },
               "make_smaller": {
                 "type": "boolean",
@@ -6921,7 +6925,7 @@
           },
           "original_optional": {
             "type": "boolean",
-            "description": "Whether the smaller copy can replace the original; see `keep_originals`"
+            "description": "Whether the smaller copy can replace the original; see `keep_lossless` and `keep_lossy`"
           },
           "received": {
             "type": "integer",
@@ -6937,7 +6941,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "About how large a smaller copy would be. Missing if it is not worth making\none, there is one already, or this server cannot."
+            "description": "About how large a smaller copy would be. Missing if it would not be smaller,\nthere is one already, or this server cannot make one."
           },
           "state": {
             "$ref": "#/components/schemas/UploadState"

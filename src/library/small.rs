@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
@@ -12,7 +12,7 @@ use lofty::{config::ParseOptions, file::AudioFile, ogg::OpusFile};
 use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
 use tokio::{fs, process::Command, sync::Notify};
 
-use super::{Library, bucket};
+use super::{Library, bucket, remove};
 use crate::s3::Fetched;
 
 /// Bytes in a millisecond of a copy, at 160 kbps
@@ -28,6 +28,11 @@ const PAUSE: Duration = Duration::from_secs(60 * 60);
 /// least a fifth of it can be saved.
 pub const WORTHWHILE: &str = "(audio_files.format = 'flac' OR audio_files.bitrate > 256
     OR audio_files.size >= 15000000) AND audio_files.size >= audio_files.duration_ms * 25";
+
+/// Whether a new song can be converted when someone asks for it: this saves
+/// something. A song at a lower bitrate would only become larger and worse.
+pub const CONVERTIBLE: &str = "(audio_files.format = 'flac' OR audio_files.bitrate > 160)
+    AND audio_files.size > audio_files.duration_ms * 20";
 
 pub struct Smaller {
     ffmpeg: String,
@@ -50,8 +55,11 @@ enum Outcome {
         size: i64,
         clean: bool,
     },
-    /// The bucket has it, but the database comes from an older backup.
-    Moved(i64),
+    /// It was made before, but the database comes from an older backup.
+    Found {
+        size: i64,
+        in_bucket: bool,
+    },
     /// Trying again would not help.
     Failed(String),
 }
@@ -98,6 +106,12 @@ impl Smaller {
             tracing::error!(
                 error = format!("{error:#}"),
                 "cannot check the smaller files"
+            );
+        }
+        if let Err(error) = drop_originals(library, db).await {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "cannot delete replaced originals"
             );
         }
         if !self.available {
@@ -167,6 +181,7 @@ impl Smaller {
             tracing::warn!(audio = job.id, reason, "cannot make a smaller file");
         }
         finish(library, db, &job, &partial, outcome).await?;
+        drop_originals(library, db).await?;
         library.wake_bucket();
         Ok(true)
     }
@@ -180,6 +195,16 @@ impl Smaller {
     ) -> anyhow::Result<Outcome> {
         let mut original = library.audio_path(&job.sha256, &job.format);
         if job.in_bucket || !fs::try_exists(&original).await? {
+            let made = library.small_path(&job.sha256);
+            if let Ok(Ok((size, duration_ms))) =
+                tokio::task::spawn_blocking(move || check(&made)).await
+                && same_length(duration_ms, job.duration_ms)
+            {
+                return Ok(Outcome::Found {
+                    size,
+                    in_bucket: false,
+                });
+            }
             let found = match &library.bucket {
                 Some(bucket) => {
                     let key = bucket::key(&job.sha256, &job.format);
@@ -190,7 +215,10 @@ impl Smaller {
                             .size(&bucket::key(&job.sha256, "opus"))
                             .await?
                     {
-                        return Ok(Outcome::Moved(size as i64));
+                        return Ok(Outcome::Found {
+                            size: size as i64,
+                            in_bucket: true,
+                        });
                     }
                     found
                 }
@@ -255,7 +283,7 @@ impl Smaller {
             return Ok(Outcome::Failed("The copy is damaged.".into()));
         };
         // A damaged original can end early without an error.
-        if (duration_ms - job.duration_ms).abs() > 1000 + job.duration_ms / 100 {
+        if !same_length(duration_ms, job.duration_ms) {
             return Ok(Outcome::Failed(
                 "The copy is not as long as the original.".into(),
             ));
@@ -267,6 +295,10 @@ impl Smaller {
         let clean = output.stderr.is_empty();
         Ok(Outcome::Ready { size, clean })
     }
+}
+
+fn same_length(copy_ms: i64, original_ms: i64) -> bool {
+    (copy_ms - original_ms).abs() <= 1000 + original_ms / 100
 }
 
 fn address(path: &Path) -> std::ffi::OsString {
@@ -307,9 +339,10 @@ async fn finish(
     // So that a clean-up does not remove the original in between.
     let _files = library.files.lock().await;
     let clean = !matches!(outcome, Outcome::Ready { clean: false, .. });
+    let found = matches!(outcome, Outcome::Found { .. });
     let (state, size, moved, error) = match outcome {
         Outcome::Ready { size, .. } => ("ready", Some(size), false, None),
-        Outcome::Moved(size) => ("ready", Some(size), true, None),
+        Outcome::Found { size, in_bucket } => ("ready", Some(size), in_bucket, None),
         Outcome::Failed(reason) => ("failed", None, false, Some(reason)),
     };
     let mut db = db.begin_with("BEGIN IMMEDIATE").await?;
@@ -334,7 +367,7 @@ async fn finish(
             .execute(&mut *db)
             .await?;
     }
-    if size.is_none() || moved {
+    if size.is_none() || found {
         db.commit().await?;
         return Ok(());
     }
@@ -352,6 +385,85 @@ async fn finish(
     Ok(())
 }
 
+/// Deletes originals that nobody wants to keep, once their smaller copy is on the
+/// disk. With a bucket, that waits until the copy is there; see `bucket.rs`.
+async fn drop_originals(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
+    if library.bucket.is_some() {
+        return Ok(());
+    }
+    let _files = library.files.lock().await;
+    let files: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT id, sha256, format, small_files.size
+         FROM small_files JOIN audio_files ON id = audio_file_id
+         WHERE original = 'drop' AND state = 'ready' AND small_files.in_bucket = 0",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, sha256, format, size) in files {
+        let copy = fs::metadata(library.small_path(&sha256)).await;
+        if !copy.is_ok_and(|copy| copy.len() == size as u64) {
+            tracing::error!(sha256, "a smaller file is missing, so its original stays");
+            continue;
+        }
+        sqlx::query("UPDATE audio_files SET original = 'gone' WHERE id = ?")
+            .bind(&id)
+            .execute(db)
+            .await?;
+        remove(&library.audio_path(&sha256, &format)).await?;
+    }
+    Ok(())
+}
+
+/// An original that is here although its copy replaced it: the server stopped just
+/// before deleting it, or someone brought it back.
+pub struct Replaced {
+    id: String,
+    pub sha256: String,
+    /// Of the copy
+    pub size: i64,
+    pub in_bucket: bool,
+    pub path: PathBuf,
+}
+
+impl Replaced {
+    /// For when the copy is missing, and this is all there is.
+    pub async fn convert_again(&self, db: &SqlitePool) -> anyhow::Result<()> {
+        tracing::warn!(self.sha256, "a smaller file is missing and is made again");
+        let mut db = db.begin_with("BEGIN IMMEDIATE").await?;
+        for sql in [
+            "UPDATE audio_files SET original = 'drop', in_bucket = 0 WHERE id = ?",
+            "UPDATE small_files SET state = 'waiting', size = NULL, in_bucket = 0, error = NULL
+             WHERE audio_file_id = ?",
+        ] {
+            sqlx::query(sql).bind(&self.id).execute(&mut *db).await?;
+        }
+        Ok(db.commit().await?)
+    }
+}
+
+pub async fn replaced(library: &Library, db: &SqlitePool) -> anyhow::Result<Vec<Replaced>> {
+    let gone: Vec<(String, String, String, i64, bool)> = sqlx::query_as(
+        "SELECT id, sha256, format, coalesce(small_files.size, 0), small_files.in_bucket
+         FROM audio_files JOIN small_files ON audio_file_id = id WHERE original = 'gone'",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut found = Vec::new();
+    for (id, sha256, format, size, in_bucket) in gone {
+        let path = library.audio_path(&sha256, &format);
+        if fs::try_exists(&path).await? {
+            found.push(Replaced {
+                id,
+                sha256,
+                size,
+                in_bucket,
+                path,
+            });
+        }
+    }
+    Ok(found)
+}
+
 /// After a start: removes unfinished files, and plans to make missing ones again.
 async fn tidy(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
     let mut entries = fs::read_dir(library.dir.join("small")).await?;
@@ -360,10 +472,24 @@ async fn tidy(library: &Library, db: &SqlitePool) -> anyhow::Result<()> {
             fs::remove_file(entry.path()).await?;
         }
     }
+    for file in replaced(library, db).await? {
+        // With a bucket, the copy may be there; see `bucket.rs`.
+        if library.bucket.is_some() {
+            break;
+        }
+        let copy = fs::metadata(library.small_path(&file.sha256)).await;
+        if copy.is_ok_and(|copy| copy.len() == file.size as u64) {
+            remove(&file.path).await?;
+        } else {
+            file.convert_again(db).await?;
+        }
+    }
+    // Without its original, a missing copy cannot be made again. Someone may
+    // still bring the file back.
     let ready: Vec<(String, String)> = sqlx::query_as(
         "SELECT audio_file_id, sha256 FROM small_files
          JOIN audio_files ON audio_files.id = audio_file_id
-         WHERE state = 'ready' AND small_files.in_bucket = 0",
+         WHERE state = 'ready' AND small_files.in_bucket = 0 AND original <> 'gone'",
     )
     .fetch_all(db)
     .await?;
@@ -401,19 +527,25 @@ pub async fn keep_originals(db: &mut SqliteConnection) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Puts a new album's large songs on the list. `keep` says what happens to the
+/// Which originals stay next to their smaller copy.
+pub struct Keep {
+    pub lossless: bool,
+    pub lossy: bool,
+}
+
+/// Puts a new album's songs on the list. `keep` says what happens to the
 /// originals of songs that were not in the library before.
 pub async fn request_release(
     db: &mut SqliteConnection,
     release_id: &str,
-    keep: bool,
+    keep: Keep,
 ) -> sqlx::Result<()> {
     let sql = format!(
         "INSERT INTO small_files (audio_file_id)
          SELECT DISTINCT audio_files.id FROM release_tracks
          JOIN recordings ON recordings.id = recording_id
          JOIN audio_files ON audio_files.id = recordings.audio_file_id
-         WHERE release_id = ? AND {WORTHWHILE}
+         WHERE release_id = ? AND {CONVERTIBLE}
          ON CONFLICT DO NOTHING"
     );
     sqlx::query(AssertSqlSafe(sql))
@@ -421,15 +553,16 @@ pub async fn request_release(
         .execute(&mut *db)
         .await?;
     sqlx::query(
-        "UPDATE audio_files SET original = ?1
+        "UPDATE audio_files SET original = iif(iif(format = 'flac', ?1, ?3), 'keep', 'drop')
          WHERE original <> 'gone' AND in_bucket = 0
             AND id IN (SELECT audio_file_id FROM small_files WHERE state = 'waiting')
             AND id IN (SELECT audio_file_id FROM recordings
                 JOIN release_tracks ON recording_id = recordings.id
                 GROUP BY recordings.id HAVING min(release_id) = ?2 AND max(release_id) = ?2)",
     )
-    .bind(if keep { "keep" } else { "drop" })
+    .bind(keep.lossless)
     .bind(release_id)
+    .bind(keep.lossy)
     .execute(db)
     .await?;
     Ok(())

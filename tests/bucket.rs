@@ -613,7 +613,7 @@ async fn publish(server: &Server, root: &Device, song: &Value, keep: Option<bool
     let mut release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"], "make_smaller": true,
         "tracks": [{"upload_id": song["id"], "disc": 1, "number": 1, "title": "Loud", "artists": ["Noise"]}]});
     if let Some(keep) = keep {
-        release["keep_originals"] = keep.into();
+        release["keep_lossless"] = keep.into();
     }
     let (status, album) = server
         .call("POST", "/releases", &root.access, release)
@@ -748,6 +748,26 @@ async fn only_the_smaller_copy_is_kept() {
     assert_eq!(status, 307);
     let reply = reqwest::get(&link).await.unwrap();
     assert!(reply.bytes().await.unwrap().starts_with(b"OggS"));
+
+    // The bucket lost the copy, and someone brings back the original.
+    let path = server.data.path().join(&large);
+    let copy = reqwest::get(&link).await.unwrap().bytes().await.unwrap();
+    remote.storage.delete(&small).await.unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let Server { data, db, .. } = server;
+    db.close().await;
+    let server = remote.open(data).await;
+    let (_, body) = server.login("root", PASSWORD).await;
+    let root = device(&body);
+    let bucket = server.state.library.bucket.as_ref().unwrap();
+    let alone = bucket.work(&server.state.library, &server.db, true);
+    let _ = tokio::time::timeout(Duration::from_millis(500), alone).await;
+    assert!(path.is_file(), "the only file left");
+    let done = async || original(&server).await == "gone" && !path.exists();
+    shrink(&server, done).await;
+    let size = remote.storage.size(&small).await.unwrap();
+    assert_eq!(size, Some(copy.len() as u64));
+    let found = audio(&server, &root, &album).await;
 
     // The same original is recognised, although it is not stored any more.
     let again = upload(&server, &root, &bytes).await;
