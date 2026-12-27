@@ -11,7 +11,7 @@ ffmpeg with libopus, and `nice` and `ionice`; without them they are not offered.
 Their tests are skipped too, unless `CANTUS_TEST_FFMPEG` has the path of one.
 
 ```sh
-cargo run                    # http://127.0.0.1:8080/api/v1/health
+cargo run                    # http://127.0.0.1:9090/api/v1/health
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -25,7 +25,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CANTUS_LISTEN` | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | IP address and port |
+| `CANTUS_LISTEN` | `127.0.0.1:9090` (image: `0.0.0.0:9090`) | IP address and port |
 | `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, music, covers and unfinished uploads |
 | `CANTUS_CORS_ORIGINS` | none | Comma-separated origins of the web app |
 | `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
@@ -169,77 +169,16 @@ for ten minutes after a pause. See `src/api/party/friends.rs`.
 
 ## Deployment
 
-One container holds the server and the web app. It listens on **port 8080**, only
-on the machine itself, and a web server in front of it adds HTTPS. This is the
-short version for a VPS that already runs nginx 1.25.1 or newer, Docker and
-Certbot. [deploy/README.md](deploy/README.md) explains every step, setting up the
+One container holds the server and the web app. It listens on **port 9090**, only
+on the machine itself, and nginx in front of it adds HTTPS. This is the short
+version for a VPS that already runs nginx 1.25.1 or newer, Docker, Certbot and
+git. [deploy/README.md](deploy/README.md) explains every step, setting up the
 machine, backups, restoring, updates, and using Caddy if there is no nginx.
 
-### 1. Build the image
+### 1. Create a bucket at Backblaze B2
 
-On your own computer, in the folder that contains `cantus-server` and
-`cantus-web`, because compiling needs more memory than a small VPS has. For an
-ARM VPS, add `--platform linux/arm64`.
-
-```sh
-docker build -t cantus-server --target full --build-context web-source=cantus-web cantus-server
-docker save cantus-server | gzip | ssh root@VPS docker load
-rsync -av cantus-server/deploy/ root@VPS:/opt/cantus/ --exclude .env
-```
-
-Without `--target full`, the image has only the server.
-
-### 2. Start it
-
-On the VPS:
-
-```sh
-mkdir -p /srv/cantus && chown 10001:10001 /srv/cantus
-cd /opt/cantus
-cp .env.example .env
-nano .env
-docker compose up -d --no-build
-docker compose logs server               # shows the setup token
-```
-
-In `.env`, remove the `#` before `COMPOSE_FILE=compose.nginx.yaml` and set
-`CANTUS_SERVER_NAME`. The database and covers are in `CANTUS_DATA_PATH`
-(`/srv/cantus`), outside of the container, so they survive updates.
-
-### 3. Choose the port
-
-If something else uses port 8080 on the VPS, change it in two places:
-
-| Where | Default | Example for port 9000 |
-|---|---|---|
-| `/opt/cantus/.env` | `CANTUS_PORT=8080` | `CANTUS_PORT=9000` |
-| the nginx file from step 4 | `proxy_pass http://127.0.0.1:8080;` | `proxy_pass http://127.0.0.1:9000;` |
-
-Then run `docker compose up -d --no-build` and `systemctl reload nginx`. Leave
-`CANTUS_LISTEN` alone: that is the port inside the container, which stays 8080.
-Do not open this port in the firewall. Only 80 and 443 have to be reachable.
-
-Without Docker, the server listens on `127.0.0.1:8080`, which `CANTUS_LISTEN`
-changes.
-
-### 4. Put nginx in front of it
-
-Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`:
-
-```sh
-sed 's/music.example/YOUR.DOMAIN/' /opt/cantus/nginx.conf > /etc/nginx/sites-available/cantus
-ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
-nginx -t && systemctl reload nginx
-certbot --nginx --redirect -d YOUR.DOMAIN
-```
-
-Then open `https://YOUR.DOMAIN` and create your account with the setup token.
-Not earlier: without HTTPS, passwords travel unprotected.
-
-### 5. Keep the music at Backblaze B2 (optional)
-
-Music then moves to a bucket in the background. The database and covers stay on
-the VPS. In Backblaze's web console:
+The music goes there, and the database and covers stay on the VPS. To keep the
+music on the VPS too, skip this step. In Backblaze's web console:
 
 1. Create a **private** bucket that only Cantus uses.
 2. In its lifecycle settings, choose **Keep only the last version**. Otherwise
@@ -250,21 +189,83 @@ the VPS. In Backblaze's web console:
 4. Create an application key that may **read and write** this bucket only. The
    master key does not work. The key itself is only shown once.
 
-In `/opt/cantus/.env`, remove the `#` before these lines and fill them in:
+### 2. Clone both repositories and start
+
+On the VPS, as root:
 
 ```sh
-CANTUS_S3_ENDPOINT=https://s3.eu-central-003.backblazeb2.com
-CANTUS_S3_REGION=eu-central-003
-CANTUS_S3_BUCKET=your-bucket-name
-CANTUS_S3_ACCESS_KEY=the keyID
-CANTUS_S3_SECRET_KEY=the applicationKey
+cd /opt && git clone git@github.com:AlexMealey/cantus-server.git && git clone git@github.com:AlexMealey/cantus-web.git
+cantus-server/deploy/setup.sh
 ```
 
-The endpoint is on the bucket's page, and the region is its middle part. Run
-`docker compose up -d --no-build` again, then add an album. After a few minutes
-its songs are in the bucket, in the folders `small` and `music`; problems are in
-`docker compose logs server`.
+The script asks where to keep the music: at Backblaze B2 (just press Enter), in
+another bucket with an S3-compatible interface, or on this machine. For
+Backblaze it needs four things:
 
-The bucket then has the only copy of the music, so
-[copy it to another place](deploy/README.md#music-in-a-bucket) regularly. Other
-providers with an S3-compatible interface work the same way.
+| Question | Where to find it |
+|---|---|
+| Bucket name | Your bucket's page |
+| Endpoint | Your bucket's page, such as `s3.eu-central-003.backblazeb2.com` |
+| keyID | Shown with the new application key |
+| applicationKey | The same. It stays hidden while you paste it |
+
+It checks that the bucket accepts the key, saves everything in `deploy/.env`,
+builds the image, starts the container and shows the setup token. Run it again
+to change the storage. The database and covers are in `/srv/cantus`, outside of
+the container, so they survive updates.
+
+If GitHub refuses the SSH address, add a
+[deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
+for each repository, or clone with `https://github.com/AlexMealey/…` if they are
+public.
+
+**Building needs a few GB of memory.** For a smaller VPS, build on your own
+computer, in the folder that contains both repositories, and copy the image. For
+an ARM VPS, add `--platform linux/arm64` to the first command.
+
+```sh
+docker build -t cantus-server --target full --build-context web-source=cantus-web cantus-server
+docker save cantus-server | gzip | ssh root@VPS docker load
+```
+
+Then run `cantus-server/deploy/setup.sh --no-build` on the VPS.
+
+### 3. Put nginx in front of it
+
+Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`:
+
+```sh
+sed 's/music.example/YOUR.DOMAIN/' /opt/cantus-server/deploy/nginx.conf > /etc/nginx/sites-available/cantus
+ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot --nginx --redirect -d YOUR.DOMAIN
+```
+
+Then open `https://YOUR.DOMAIN` and create your account with the setup token.
+Not earlier: without HTTPS, passwords travel unprotected.
+
+### Using another port
+
+If something else uses port 9090 on the VPS, change it in two places:
+
+| Where | Default | Example for port 9000 |
+|---|---|---|
+| `/opt/cantus-server/deploy/.env` | `#CANTUS_PORT=9090` | `CANTUS_PORT=9000` |
+| `/etc/nginx/sites-available/cantus` | `proxy_pass http://127.0.0.1:9090;` | `proxy_pass http://127.0.0.1:9000;` |
+
+Then run `docker compose up -d --no-build` in `/opt/cantus-server/deploy` and
+`systemctl reload nginx`. Leave `CANTUS_LISTEN` alone: that is the port inside the
+container. Do not open this port in the firewall. Only 80 and 443 have to be
+reachable. Without Docker, the server also listens on `127.0.0.1:9090`, which
+`CANTUS_LISTEN` changes.
+
+### Updating
+
+```sh
+cd /opt && git -C cantus-server pull && git -C cantus-web pull
+cd cantus-server/deploy && docker compose up -d --build
+```
+
+The bucket has the only copy of the music, so
+[copy it to another place](deploy/README.md#music-in-a-bucket) regularly, and the
+[database and covers](deploy/README.md#5-backups) too.

@@ -42,10 +42,10 @@ COPY --from=ffmpeg /out/ffmpeg /usr/local/bin/ffmpeg
 COPY --from=build /out/cantus-server /usr/local/bin/cantus-server
 # A new named volume mounted here inherits this ownership.
 COPY --from=build --chown=cantus:cantus /out/data /data
-ENV CANTUS_LISTEN=0.0.0.0:8080 CANTUS_DATA_DIR=/data
+ENV CANTUS_LISTEN=0.0.0.0:9090 CANTUS_DATA_DIR=/data
 USER cantus
 VOLUME /data
-EXPOSE 8080
+EXPOSE 9090
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=1s \
     CMD ["cantus-server", "healthcheck"]
 ENTRYPOINT ["cantus-server"]

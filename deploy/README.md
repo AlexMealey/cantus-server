@@ -224,7 +224,10 @@ and start again. Without the files, the server refuses to start.
 
 If nginx already runs on the VPS for other sites, it can take Caddy's place. The
 server and the web app are then in one container, which only nginx can reach.
-Follow the steps above with these differences:
+The [short version](../README.md#deployment) does this with a script, `setup.sh`,
+from a clone in `/opt/cantus-server`. Commands in this guide for `/opt/cantus`
+then belong in `/opt/cantus-server/deploy`. To do it by hand, follow the steps
+above with these differences:
 
 **Step 2:** also install nginx 1.25.1 or newer (Debian 13 has it) and Certbot:
 
@@ -244,7 +247,7 @@ For the monthly update, add `--pull --no-cache` to the first command.
 
 **Step 4:** in `.env`, remove the `#` before `COMPOSE_FILE=compose.nginx.yaml`.
 All `docker compose` commands in this guide then use that file. If something else
-uses port 8080, choose another one with `CANTUS_PORT`, and change it in the nginx
+uses port 9090, choose another one with `CANTUS_PORT`, and change it in the nginx
 file too. After starting Cantus, set up nginx:
 
 ```sh
@@ -261,7 +264,7 @@ create your account before it is done: until then, passwords travel unprotected.
 changing `.env`, because both need ports 80 and 443. The data stays.
 
 If nginx runs in a container too, it cannot use `127.0.0.1`. Put both containers
-in one Docker network and use `http://server:8080` in the nginx file.
+in one Docker network and use `http://server:9090` in the nginx file.
 
 ## Web app on another host
 
