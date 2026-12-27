@@ -26,6 +26,7 @@ tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "s
 tower-http = { version = "0.7.1", features = ["cors", "fs", "trace", "catch-panic", "set-header"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
 utoipa = { version = "6.0.0", features = ["uuid"] }
 utoipa-axum = "0.3.0"
 uuid = { version = "1.30.0", features = ["serde", "v4"] }

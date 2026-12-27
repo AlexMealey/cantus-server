@@ -68,7 +68,7 @@ pub async fn prune(db: &mut SqliteConnection) -> sqlx::Result<()> {
             (kind = 'artist' AND id NOT IN (SELECT artist_id FROM recording_credits)
                 AND id NOT IN (SELECT artist_id FROM release_credits))
             OR (kind = 'tag' AND id NOT IN (SELECT tag_id FROM song_tags))
-            OR (kind = 'album' AND id NOT IN (SELECT id FROM releases))
+            OR (kind = 'album' AND id NOT IN (SELECT id FROM releases WHERE NOT loose))
             OR (kind = 'song' AND id NOT IN (SELECT id FROM recordings))",
     )
     .execute(db)

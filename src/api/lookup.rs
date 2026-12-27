@@ -2,7 +2,10 @@ use std::collections::HashSet;
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State},
+    http::header,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -11,13 +14,16 @@ use uuid::Uuid;
 use super::{
     AppState,
     extract::{Body, Query},
-    library::{NewImage, ReleaseKind, save_image},
+    library::{NewImage, ReleaseKind, image_format, save_image},
     tags::NewTag,
 };
 use crate::{
     auth::{permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::tags::{self, TagKind},
+    library::{
+        names::{plain, similar},
+        tags::{self, TagKind},
+    },
     lookup::PATIENCE,
 };
 
@@ -27,7 +33,7 @@ const CONTACT: &str = "lookup_contact";
 
 const LASTFM_KEY: &str = "lastfm_key";
 
-async fn saved_contact(state: &AppState) -> sqlx::Result<Option<String>> {
+pub async fn saved_contact(state: &AppState) -> sqlx::Result<Option<String>> {
     setting(state, CONTACT).await
 }
 
@@ -139,28 +145,31 @@ pub async fn set_settings(
 
 // What MusicBrainz and LRCLIB send, as far as it is used.
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Credit {
     name: String,
+    /// What stands between this name and the next
+    #[serde(default)]
+    joinphrase: String,
     artist: Option<Tagged>,
 }
 
 /// Anything on MusicBrainz that people have given genres
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Tagged {
     #[serde(default)]
     genres: Vec<Counted>,
 }
 
 /// A genre of MusicBrainz or a tag of Last.fm, with how many people agree
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Counted {
     name: String,
     #[serde(default)]
     count: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Group {
     id: String,
@@ -189,7 +198,7 @@ impl Group {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MbRelease {
     id: String,
@@ -209,7 +218,7 @@ struct MbRelease {
     genres: Vec<Counted>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Medium {
     #[serde(default)]
     position: i64,
@@ -218,7 +227,7 @@ struct Medium {
     tracks: Vec<MbTrack>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct MbTrack {
     title: String,
@@ -228,13 +237,25 @@ struct MbTrack {
     artist_credit: Vec<Credit>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct MbResults {
     releases: Vec<MbRelease>,
 }
 
 fn names(credits: Vec<Credit>) -> Vec<String> {
     credits.into_iter().map(|credit| credit.name).collect()
+}
+
+/// Main artists, and guests after a "feat."
+fn main_and_guests(credits: Vec<Credit>) -> (Vec<String>, Vec<String>) {
+    let feat = |credit: &Credit| {
+        let phrase = credit.joinphrase.to_lowercase();
+        phrase.contains("feat") || phrase.contains("ft.")
+    };
+    let main = credits.iter().position(feat);
+    let mut names = names(credits);
+    let guests = main.map_or(vec![], |last| names.split_off(last + 1));
+    (names, guests)
 }
 
 fn year(date: Option<&str>) -> Option<i64> {
@@ -335,12 +356,16 @@ pub struct FoundTrack {
     number: i64,
     title: String,
     artists: Vec<String>,
+    /// Artists that the song only features
+    guests: Vec<String>,
     duration_ms: Option<i64>,
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct FoundReleaseDetails {
     id: String,
+    /// MusicBrainz ID of all editions together, to find a cover
+    group_id: Option<Uuid>,
     title: String,
     artists: Vec<String>,
     kind: ReleaseKind,
@@ -380,35 +405,426 @@ pub async fn get_found_release(
     Path(id): Path<Uuid>,
 ) -> Reply<FoundReleaseDetails> {
     let contact = contact(&state, &user).await?;
-    let release = load(&state, id, &contact).await?;
+    Ok(Json(describe(load(&state, id, &contact).await?)))
+}
+
+fn describe(release: MbRelease) -> FoundReleaseDetails {
     let tags = genres(&release);
     let group = release.release_group.as_ref();
     let first = group.and_then(|group| group.first_release_date.as_deref());
     let tracks = release.media.into_iter().flat_map(|medium| {
-        medium.tracks.into_iter().map(move |track| FoundTrack {
-            disc: medium.position.max(1),
-            number: track.position,
-            title: track.title,
-            artists: names(track.artist_credit),
-            duration_ms: track.length,
+        medium.tracks.into_iter().map(move |track| {
+            let (artists, guests) = main_and_guests(track.artist_credit);
+            FoundTrack {
+                disc: medium.position.max(1),
+                number: track.position,
+                title: track.title,
+                artists,
+                guests,
+                duration_ms: track.length,
+            }
         })
     });
-    Ok(Json(FoundReleaseDetails {
+    FoundReleaseDetails {
+        group_id: group.and_then(|group| group.id.parse().ok()),
         kind: group.map_or(ReleaseKind::Album, Group::kind),
         year: year(first).or_else(|| year(release.date.as_deref())),
         tracks: tracks.collect(),
         tags,
         id: release.id,
         title: release.title,
-        artists: names(release.artist_credit),
+        artists: main_and_guests(release.artist_credit).0,
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct MyRelease {
+    title: String,
+    /// The first one
+    artist: String,
+    /// The length of each song in playing order, as far as it is known
+    #[schema(max_items = 1000)]
+    durations_ms: Vec<Option<i64>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ReleaseMatch {
+    /// Whether it is certainly the same album
+    confident: bool,
+    /// Nothing if no album is close enough
+    release: Option<FoundReleaseDetails>,
+}
+
+/// In milliseconds. More is another version of a song.
+const SAME_LENGTH: i64 = 3000;
+
+fn same_length(mine: Option<i64>, found: Option<i64>) -> bool {
+    match (mine, found) {
+        (Some(mine), Some(found)) => (mine - found).abs() <= SAME_LENGTH,
+        _ => true,
+    }
+}
+
+/// Whether these are the title and one of the artists, and whether they are at least similar
+fn compare((title, artist): (&str, &str), (found, credits): (&str, &[Credit])) -> (bool, bool) {
+    let (title, artist, found) = (plain(title), plain(artist), plain(found));
+    if title.is_empty() || artist.is_empty() {
+        return (false, false);
+    }
+    let same = title == found && credits.iter().any(|c| plain(&c.name) == artist);
+    let alike =
+        similar(&title, &found) && credits.iter().any(|c| similar(&plain(&c.name), &artist));
+    (same, same || alike)
+}
+
+/// The best album with this many songs, and whether its title and artist are the same.
+async fn best_release(
+    state: &AppState,
+    title: &str,
+    artist: &str,
+    songs: i64,
+    contact: &str,
+) -> Result<Option<(MbRelease, bool)>, ApiError> {
+    let fields = [field("release", title), field("artist", artist)];
+    let [Some(title_field), Some(artist_field)] = fields else {
+        return Ok(None);
+    };
+    let query = format!("{title_field} AND {artist_field}");
+    let lookup = &state.lookup;
+    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
+    let url = lookup.musicbrainz.url(&["release", ""], &params);
+    let found: Option<MbResults> = lookup.json(&lookup.musicbrainz, url, contact).await?;
+    let mut best = None;
+    for release in found.into_iter().flat_map(|found| found.releases) {
+        let (same, alike) = compare((title, artist), (&release.title, &release.artist_credit));
+        if release.track_count != songs {
+            continue;
+        }
+        if same {
+            best = Some((release, true));
+            break;
+        }
+        if alike && release.score >= 90 && best.is_none() {
+            best = Some((release, false));
+        }
+    }
+    let Some((id, same)) = best.and_then(|(found, same)| Some((found.id.parse().ok()?, same)))
+    else {
+        return Ok(None);
+    };
+    match load(state, id, contact).await {
+        Ok(release) => Ok(Some((release, same))),
+        Err(ApiError::NotFound) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Find the album on MusicBrainz that someone is adding
+#[utoipa::path(
+    post, path = "/lookup/match-release", operation_id = "matchRelease", tag = "lookup",
+    security(("bearer" = [])),
+    request_body = MyRelease,
+    responses(
+        (status = 200, body = ReleaseMatch, description = "The same or a similar album, if there is one"),
+        (status = "default", body = ErrorBody, description = "Off, busy or not allowed"),
+    )
+)]
+pub async fn match_release(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Body(mine): Body<MyRelease>,
+) -> Reply<ReleaseMatch> {
+    let contact = contact(&state, &user).await?;
+    let songs = mine.durations_ms.len() as i64;
+    let found = best_release(&state, &mine.title, &mine.artist, songs, &contact).await?;
+    let Some((release, same)) = found else {
+        return Ok(Json(ReleaseMatch {
+            confident: false,
+            release: None,
+        }));
+    };
+    let release = describe(release);
+    let mut lengths = mine.durations_ms.iter().zip(&release.tracks);
+    let confident = same
+        && release.tracks.len() == mine.durations_ms.len()
+        && lengths.all(|(mine, found)| same_length(*mine, found.duration_ms));
+    Ok(Json(ReleaseMatch {
+        confident,
+        release: Some(release),
     }))
+}
+
+#[derive(Serialize, Deserialize)]
+struct MbRecordings {
+    recordings: Vec<MbRecording>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MbRecording {
+    title: String,
+    #[serde(default)]
+    score: i64,
+    length: Option<i64>,
+    first_release_date: Option<String>,
+    #[serde(default)]
+    artist_credit: Vec<Credit>,
+    #[serde(default)]
+    releases: Vec<MbAppearance>,
+}
+
+/// An album with the place of one song on it
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MbAppearance {
+    id: String,
+    title: String,
+    /// Missing if it is the same as the song's
+    artist_credit: Option<Vec<Credit>>,
+    release_group: Option<Group>,
+    #[serde(default)]
+    media: Vec<MbPlace>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MbPlace {
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    track: Vec<MbNumber>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MbNumber {
+    /// Can be something like "A1"
+    number: Option<String>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct MySong {
+    title: String,
+    /// The first one
+    artist: String,
+    duration_ms: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct SongMatch {
+    /// Whether it is certainly the same song
+    confident: bool,
+    /// Nothing if no song is close enough
+    song: Option<FoundSong>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct FoundSong {
+    title: String,
+    artists: Vec<String>,
+    /// Artists that the song only features
+    guests: Vec<String>,
+    /// When it first came out
+    year: Option<i64>,
+    /// An album or single with a cover for it, perhaps
+    cover: Option<CoverSource>,
+    /// Not for songs that only came out as a single
+    album: Option<FoundPlace>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CoverSource {
+    id: String,
+    group_id: Option<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct FoundPlace {
+    id: String,
+    title: String,
+    artists: Vec<String>,
+    kind: ReleaseKind,
+    disc: i64,
+    number: Option<i64>,
+}
+
+/// Albums of the artist come before compilations.
+fn preference(place: &MbAppearance) -> i64 {
+    let Some(group) = &place.release_group else {
+        return 4;
+    };
+    match (group.kind(), group.secondary_types.is_empty()) {
+        (ReleaseKind::Album, true) => 0,
+        (ReleaseKind::Ep, true) => 1,
+        (ReleaseKind::Single, _) => 2,
+        _ => 3,
+    }
+}
+
+/// Find a song on MusicBrainz that has no album
+#[utoipa::path(
+    get, path = "/lookup/match-song", operation_id = "matchSong", tag = "lookup",
+    security(("bearer" = [])),
+    params(MySong),
+    responses(
+        (status = 200, body = SongMatch, description = "The same or a similar song, if there is one"),
+        (status = "default", body = ErrorBody, description = "Off, busy or not allowed"),
+    )
+)]
+pub async fn match_song(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(mine): Query<MySong>,
+) -> Reply<SongMatch> {
+    let contact = contact(&state, &user).await?;
+    let nothing = SongMatch {
+        confident: false,
+        song: None,
+    };
+    let fields = [
+        field("recording", &mine.title),
+        field("artist", &mine.artist),
+    ];
+    let [Some(title), Some(artist)] = fields else {
+        return Ok(Json(nothing));
+    };
+    let query = format!("{title} AND {artist}");
+    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
+    let lookup = &state.lookup;
+    let url = lookup.musicbrainz.url(&["recording", ""], &params);
+    let found: Option<MbRecordings> = lookup.json(&lookup.musicbrainz, url, &contact).await?;
+    let mut candidates: Vec<_> = found
+        .into_iter()
+        .flat_map(|found| found.recordings)
+        .filter_map(|song| {
+            let credits = &song.artist_credit;
+            let (same, alike) = compare((&mine.title, &mine.artist), (&song.title, credits));
+            let length = same_length(mine.duration_ms, song.length);
+            (same || alike && length && song.score >= 90).then_some((same && length, song))
+        })
+        .collect();
+    candidates.sort_by_key(|(sure, _)| !sure);
+    let Some((confident, mut song)) = candidates.into_iter().next() else {
+        return Ok(Json(nothing));
+    };
+    song.releases.sort_by_key(preference);
+    let cover = song.releases.first().map(|place| CoverSource {
+        id: place.id.clone(),
+        group_id: place
+            .release_group
+            .as_ref()
+            .and_then(|group| group.id.parse().ok()),
+    });
+    let (artists, guests) = main_and_guests(song.artist_credit);
+    let place = song.releases.into_iter().next();
+    let album = place.filter(|place| preference(place) < 2).map(|place| {
+        let medium = place.media.first();
+        let number = medium.and_then(|medium| medium.track.first()?.number.as_ref()?.parse().ok());
+        FoundPlace {
+            kind: place
+                .release_group
+                .as_ref()
+                .map_or(ReleaseKind::Album, Group::kind),
+            disc: medium.map_or(1, |medium| medium.position.max(1)),
+            number,
+            artists: match place.artist_credit {
+                Some(credits) => main_and_guests(credits).0,
+                None => artists.clone(),
+            },
+            id: place.id,
+            title: place.title,
+        }
+    });
+    Ok(Json(SongMatch {
+        confident,
+        song: Some(FoundSong {
+            title: song.title,
+            artists,
+            guests,
+            year: year(song.first_release_date.as_deref()),
+            cover,
+            album,
+        }),
+    }))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CoverQuery {
+    /// MusicBrainz ID of all editions together. Saves a request if it is known.
+    group: Option<Uuid>,
+}
+
+/// Where to look for a cover, best first
+async fn cover_places(
+    state: &AppState,
+    id: Uuid,
+    group: Option<Uuid>,
+    contact: &str,
+) -> Result<Vec<[String; 2]>, ApiError> {
+    let group = match group {
+        Some(group) => Some(group.to_string()),
+        None => load(state, id, contact)
+            .await?
+            .release_group
+            .map(|group| group.id),
+    };
+    let mut places = vec![["release".into(), id.to_string()]];
+    // Often only another edition has a picture.
+    places.extend(group.map(|group| ["release-group".into(), group]));
+    Ok(places)
+}
+
+/// Several requests must not take longer than one may.
+async fn patiently<T>(work: impl Future<Output = Result<T, ApiError>>) -> Result<T, ApiError> {
+    match tokio::time::timeout(PATIENCE, work).await {
+        Ok(result) => result,
+        Err(_) => Err(ApiError::LookupFailed(
+            "The cover took too long to load. Try again in a moment.".into(),
+        )),
+    }
+}
+
+/// See an album's cover from the Cover Art Archive before using it
+#[utoipa::path(
+    get, path = "/lookup/releases/{id}/cover", operation_id = "previewCover", tag = "lookup",
+    security(("bearer" = [])),
+    params(("id" = Uuid, Path, description = "MusicBrainz ID"), CoverQuery),
+    responses(
+        (status = 200, body = Vec<u8>, content_type = "image/*", description = "At most 250 pixels wide"),
+        (status = "default", body = ErrorBody, description = "Off, busy, no cover or not allowed"),
+    )
+)]
+pub async fn preview_cover(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<Uuid>,
+    Query(query): Query<CoverQuery>,
+) -> Result<Response, ApiError> {
+    let contact = contact(&state, &user).await?;
+    let service = &state.lookup.cover_art;
+    let picture = patiently(async {
+        for [kind, id] in cover_places(&state, id, query.group, &contact).await? {
+            let url = service.url(&[&kind, &id, "front-250"], &[]);
+            if let Some(found) = state.lookup.small_file(service, url, &contact).await? {
+                return Ok(Bytes::from(found));
+            }
+        }
+        Err(ApiError::NotFound)
+    });
+    let picture = picture.await?;
+    let format = image_format(&picture).ok_or(ApiError::NotFound)?;
+    let headers = [
+        (header::CONTENT_TYPE, format!("image/{format}")),
+        (header::CACHE_CONTROL, "private, max-age=86400".into()),
+    ];
+    Ok((headers, picture).into_response())
 }
 
 /// Store an album's cover from the Cover Art Archive
 #[utoipa::path(
     post, path = "/lookup/releases/{id}/cover", operation_id = "lookupCover", tag = "lookup",
     security(("bearer" = [])),
-    params(("id" = Uuid, Path, description = "MusicBrainz ID")),
+    params(("id" = Uuid, Path, description = "MusicBrainz ID"), CoverQuery),
     responses(
         (status = 200, body = NewImage, description = "Stored like an uploaded cover"),
         (status = "default", body = ErrorBody, description = "Off, busy, no cover or not allowed"),
@@ -418,31 +834,24 @@ pub async fn find_cover(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<Uuid>,
+    Query(query): Query<CoverQuery>,
 ) -> Reply<NewImage> {
     let contact = contact(&state, &user).await?;
-    // Several requests must not take longer than one may.
-    match tokio::time::timeout(PATIENCE, load_cover(&state, id, &contact)).await {
-        Ok(cover) => Ok(Json(cover?)),
-        Err(_) => Err(ApiError::LookupFailed(
-            "The cover took too long to load. Try again in a moment.".into(),
-        )),
-    }
+    let cover = patiently(load_cover(&state, id, query.group, &contact)).await?;
+    Ok(Json(cover))
 }
 
-async fn load_cover(state: &AppState, id: Uuid, contact: &str) -> Result<NewImage, ApiError> {
-    let release = load(state, id, contact).await?;
+async fn load_cover(
+    state: &AppState,
+    id: Uuid,
+    group: Option<Uuid>,
+    contact: &str,
+) -> Result<NewImage, ApiError> {
     let service = &state.lookup.cover_art;
-    let mut places = vec![["release", &release.id, "front-1200"]];
-    places.push(["release", &release.id, "front-500"]);
-    // Often only another edition has a picture.
-    if let Some(group) = &release.release_group {
-        places.push(["release-group", &group.id, "front-1200"]);
-        places.push(["release-group", &group.id, "front-500"]);
-    }
-    for place in places {
-        let url = service.url(&place, &[]);
-        let found = state.lookup.bytes(service, url, contact).await?;
-        // The larger size can be too large, in which case the smaller one will do.
+    for [kind, id] in cover_places(state, id, group, contact).await? {
+        // The next size is 1200 pixels, which takes several times the space.
+        let url = service.url(&[&kind, &id, "front-500"], &[]);
+        let found = state.lookup.file(service, url, contact).await?;
         if let Some(bytes) = found.filter(|bytes| bytes.len() <= 2 << 20) {
             return save_image(state, &bytes.into()).await;
         }
@@ -458,7 +867,7 @@ pub struct LyricsSearch {
     duration_ms: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LrcRecord {
     track_name: String,
@@ -531,6 +940,70 @@ pub async fn find_lyrics(
     Ok(Json(lyrics))
 }
 
+/// Lyrics of exactly this song, with times if there are any. Asks once.
+pub async fn exact_lyrics(
+    state: &AppState,
+    title: &str,
+    artist: &str,
+    duration_ms: i64,
+    contact: &str,
+) -> Result<Option<String>, ApiError> {
+    let service = &state.lookup.lrclib;
+    // Compared with a tolerance of two seconds
+    let seconds = (duration_ms as f64 / 1000.0).round() as i64;
+    if title.is_empty() || artist.is_empty() || !(1..=3600).contains(&seconds) {
+        return Ok(None);
+    }
+    let params = [
+        ("track_name", title),
+        ("artist_name", artist),
+        ("duration", &seconds.to_string()),
+    ];
+    let url = service.url(&["get"], &params);
+    let found: Option<LrcRecord> = state.lookup.json(service, url, contact).await?;
+    let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    Ok(found.and_then(|found| filled(found.synced_lyrics).or(filled(found.plain_lyrics))))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ExactSong {
+    title: String,
+    artist: String,
+    duration_ms: i64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ExactLyrics {
+    /// Nothing if LRCLIB has none for a song of this length
+    text: Option<String>,
+}
+
+/// Find the lyrics of exactly this song on LRCLIB
+#[utoipa::path(
+    get, path = "/lookup/lyrics/exact", operation_id = "lookupExactLyrics", tag = "lookup",
+    security(("bearer" = [])),
+    params(ExactSong),
+    responses(
+        (status = 200, body = ExactLyrics, description = "With times if possible"),
+        (status = "default", body = ErrorBody, description = "Off, busy or not allowed"),
+    )
+)]
+pub async fn find_exact_lyrics(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(song): Query<ExactSong>,
+) -> Reply<ExactLyrics> {
+    let contact = contact(&state, &user).await?;
+    let ExactSong {
+        title,
+        artist,
+        duration_ms,
+    } = song;
+    let text = exact_lyrics(&state, &title, &artist, duration_ms, &contact).await?;
+    Ok(Json(ExactLyrics { text }))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
 pub struct FoundTag {
     name: String,
@@ -567,15 +1040,6 @@ fn genres(release: &MbRelease) -> Vec<FoundTag> {
     found.collect()
 }
 
-/// Only words and numbers, so that punctuation does not matter
-fn plain(text: &str) -> String {
-    let text: String = text
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect();
-    tags::key(&text)
-}
-
 /// Genres of an album that MusicBrainz knows for certain, or nothing.
 pub async fn album_genres(
     state: &AppState,
@@ -584,34 +1048,9 @@ pub async fn album_genres(
     songs: i64,
     contact: &str,
 ) -> Result<Vec<FoundTag>, ApiError> {
-    let fields = [field("release", title), field("artist", artist)];
-    let [Some(title_field), Some(artist_field)] = fields else {
-        return Ok(vec![]);
-    };
-    let query = format!("{title_field} AND {artist_field}");
-    let lookup = &state.lookup;
-    let params = [("query", query.as_str()), ("fmt", "json"), ("limit", "25")];
-    let url = lookup.musicbrainz.url(&["release", ""], &params);
-    let found: Option<MbResults> = lookup.json(&lookup.musicbrainz, url, contact).await?;
-    let sure = found
-        .into_iter()
-        .flat_map(|found| found.releases)
-        .find(|release| {
-            release.track_count == songs
-                && plain(&release.title) == plain(title)
-                && release
-                    .artist_credit
-                    .iter()
-                    .any(|credit| plain(&credit.name) == plain(artist))
-        });
-    let Some(id) = sure.and_then(|release| release.id.parse().ok()) else {
-        return Ok(vec![]);
-    };
-    match load(state, id, contact).await {
-        Ok(release) => Ok(genres(&release)),
-        Err(ApiError::NotFound) => Ok(vec![]),
-        Err(error) => Err(error),
-    }
+    let found = best_release(state, title, artist, songs, contact).await?;
+    let sure = found.filter(|(_, same)| *same);
+    Ok(sure.map_or(vec![], |(release, _)| genres(&release)))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -625,19 +1064,19 @@ pub struct TagQuery {
     title: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TopTags {
     toptags: Option<TopTagList>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TopTagList {
     #[serde(default)]
     tag: Vec<Counted>,
 }
 
 /// Asks Last.fm. Replies are only shown, or kept in memory for a day.
-async fn lastfm<T: serde::de::DeserializeOwned>(
+async fn lastfm<T: Serialize + serde::de::DeserializeOwned>(
     state: &AppState,
     key: &str,
     contact: &str,
@@ -808,18 +1247,18 @@ pub async fn set_lastfm(
     Ok(Json(LastfmStatus { enabled: true }))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SimilarReply {
     similarartists: Option<SimilarList>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SimilarList {
     #[serde(default)]
     artist: Vec<Similar>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Similar {
     name: String,
     /// From 0 to 1, sent as text

@@ -56,6 +56,56 @@
         ]
       }
     },
+    "/api/v1/artists/match": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Find out whom artist names mean",
+        "description": "Compares them with the library only. Leaves out names that need no change.",
+        "operationId": "matchArtists",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ArtistNames"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Names that may mean other artists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArtistMatch"
+                  }
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Too many names",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/artists/{id}": {
       "get": {
         "tags": [
@@ -990,6 +1040,179 @@
         ]
       }
     },
+    "/api/v1/lookup/lyrics/exact": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find the lyrics of exactly this song on LRCLIB",
+        "operationId": "lookupExactLyrics",
+        "parameters": [
+          {
+            "name": "title",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artist",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "duration_ms",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "With times if possible",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExactLyrics"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/match-release": {
+      "post": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find the album on MusicBrainz that someone is adding",
+        "operationId": "matchRelease",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MyRelease"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The same or a similar album, if there is one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseMatch"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lookup/match-song": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find a song on MusicBrainz that has no album",
+        "operationId": "matchSong",
+        "parameters": [
+          {
+            "name": "title",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artist",
+            "in": "query",
+            "description": "The first one",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "duration_ms",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The same or a similar song, if there is one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SongMatch"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/lookup/releases": {
       "get": {
         "tags": [
@@ -1106,6 +1329,67 @@
       }
     },
     "/api/v1/lookup/releases/{id}/cover": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "See an album's cover from the Cover Art Archive before using it",
+        "operationId": "previewCover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "MusicBrainz ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "MusicBrainz ID of all editions together. Saves a request if it is known.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "At most 250 pixels wide",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Off, busy, no cover or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
       "post": {
         "tags": [
           "lookup"
@@ -1118,6 +1402,16 @@
             "in": "path",
             "description": "MusicBrainz ID",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "MusicBrainz ID of all editions together. Saves a request if it is known.",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -1213,6 +1507,152 @@
           },
           "default": {
             "description": "Off, busy or not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/loose-songs": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List songs without an album, newest first",
+        "operationId": "listLooseSongs",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200, 100 if left out",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of songs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SongPage"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/lyrics-search": {
+      "get": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Get the progress of the search for lyrics",
+        "operationId": "getLyricsSearch",
+        "responses": {
+          "200": {
+            "description": "The current or last one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LyricsSearch"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only for administrators",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Find lyrics for all songs without any",
+        "description": "Continues in the background. Everything it adds can be undone at once.",
+        "operationId": "startLyricsSearch",
+        "responses": {
+          "200": {
+            "description": "Started, or running already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LyricsSearch"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Lookups are off, or not an administrator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "lookup"
+        ],
+        "summary": "Stop looking for lyrics",
+        "description": "New songs still get theirs.",
+        "operationId": "stopLyricsSearch",
+        "responses": {
+          "204": {
+            "description": "Stopped"
+          },
+          "403": {
+            "description": "Only for administrators",
             "content": {
               "application/json": {
                 "schema": {
@@ -2680,7 +3120,7 @@
           "library"
         ],
         "summary": "Change an album and its songs",
-        "description": "Titles belong to this album if a song is also on others; artists always\nbelong to the song itself.",
+        "description": "Titles belong to this album if a song is also on others; artists always\nbelong to the song itself. A song without an album becomes an album this way.",
         "operationId": "editRelease",
         "parameters": [
           {
@@ -3936,6 +4376,54 @@
           }
         }
       },
+      "ArtistMatch": {
+        "type": "object",
+        "required": [
+          "name",
+          "suggestions"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "As it was sent"
+          },
+          "split": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The artists that this name certainly stands for"
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "Artists that it may stand for, best first"
+          }
+        }
+      },
+      "ArtistNames": {
+        "type": "object",
+        "required": [
+          "names"
+        ],
+        "properties": {
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "At most 500"
+          }
+        }
+      },
       "ArtistPage": {
         "type": "object",
         "required": [
@@ -3962,6 +4450,10 @@
           "name"
         ],
         "properties": {
+          "guest": {
+            "type": "boolean",
+            "description": "Whether a song only features this artist. Never set for albums."
+          },
           "id": {
             "type": "string"
           },
@@ -4116,6 +4608,24 @@
           }
         }
       },
+      "CoverSource": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "group_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "CreateInvite": {
         "type": "object",
         "required": [
@@ -4261,6 +4771,24 @@
             },
             "description": "Names in order; matching artists are reused"
           },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Artists that the song only features"
+          },
+          "own": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OwnDetails",
+                "description": "For a song without an album; ignored for others. Stays as it is if left out."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "tags": {
             "type": [
               "array",
@@ -4295,6 +4823,13 @@
           "disc": {
             "type": "integer",
             "format": "int64"
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Artists that the song only features"
           },
           "id": {
             "type": "string"
@@ -4347,6 +4882,18 @@
           }
         }
       },
+      "ExactLyrics": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Nothing if LRCLIB has none for a song of this length"
+          }
+        }
+      },
       "Existing": {
         "type": "object",
         "required": [
@@ -4370,7 +4917,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Titles of the albums it is on"
+            "description": "Titles of the albums it is on, if any"
           },
           "title": {
             "type": "string"
@@ -4411,6 +4958,44 @@
           },
           "text": {
             "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "FoundPlace": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "artists",
+          "kind",
+          "disc"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "disc": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           },
           "title": {
             "type": "string"
@@ -4486,6 +5071,14 @@
               "type": "string"
             }
           },
+          "group_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "MusicBrainz ID of all editions together, to find a cover"
+          },
           "id": {
             "type": "string"
           },
@@ -4518,6 +5111,62 @@
           }
         }
       },
+      "FoundSong": {
+        "type": "object",
+        "required": [
+          "title",
+          "artists",
+          "guests"
+        ],
+        "properties": {
+          "album": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FoundPlace",
+                "description": "Not for songs that only came out as a single"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cover": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CoverSource",
+                "description": "An album or single with a cover for it, perhaps"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Artists that the song only features"
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When it first came out"
+          }
+        }
+      },
       "FoundTag": {
         "type": "object",
         "required": [
@@ -4544,7 +5193,8 @@
           "disc",
           "number",
           "title",
-          "artists"
+          "artists",
+          "guests"
         ],
         "properties": {
           "artists": {
@@ -4563,6 +5213,13 @@
               "null"
             ],
             "format": "int64"
+          },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Artists that the song only features"
           },
           "number": {
             "type": "integer",
@@ -4899,6 +5556,41 @@
           }
         }
       },
+      "LyricsSearch": {
+        "type": "object",
+        "required": [
+          "running",
+          "done",
+          "total",
+          "found"
+        ],
+        "properties": {
+          "done": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Songs looked up so far"
+          },
+          "found": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Songs that got lyrics"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is waiting"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "MediaToken": {
         "type": "object",
         "required": [
@@ -4952,6 +5644,35 @@
               "null"
             ],
             "description": "The song it should follow; `null` moves it to the start"
+          }
+        }
+      },
+      "MyRelease": {
+        "type": "object",
+        "required": [
+          "title",
+          "artist",
+          "durations_ms"
+        ],
+        "properties": {
+          "artist": {
+            "type": "string",
+            "description": "The first one"
+          },
+          "durations_ms": {
+            "type": "array",
+            "items": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "description": "The length of each song in playing order, as far as it is known",
+            "maxItems": 1000
+          },
+          "title": {
+            "type": "string"
           }
         }
       },
@@ -5053,6 +5774,10 @@
                 "type": "boolean",
                 "description": "The same for the originals in other formats"
               },
+              "loose": {
+                "type": "boolean",
+                "description": "For one song without an album. Its title and artists count, not those of the album."
+              },
               "make_smaller": {
                 "type": "boolean",
                 "description": "Also make smaller copies of songs with a `smaller_size`, in the background"
@@ -5120,6 +5845,13 @@
             ],
             "description": "See `setFingerprint`"
           },
+          "guests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Artists that the song only features"
+          },
           "lyrics": {
             "type": [
               "string",
@@ -5143,6 +5875,25 @@
           "upload_id": {
             "type": "string",
             "description": "A finished upload of yours"
+          }
+        }
+      },
+      "OwnDetails": {
+        "type": "object",
+        "description": "What belongs to an album otherwise",
+        "properties": {
+          "cover_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },
@@ -6188,6 +6939,7 @@
           "id",
           "title",
           "kind",
+          "loose",
           "artists",
           "track_count",
           "duration_ms",
@@ -6226,6 +6978,10 @@
           },
           "kind": {
             "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "loose": {
+            "type": "boolean",
+            "description": "Whether it only holds a song without an album. Lists leave these out."
           },
           "title": {
             "type": "string"
@@ -6313,6 +7069,29 @@
           "single",
           "compilation"
         ]
+      },
+      "ReleaseMatch": {
+        "type": "object",
+        "required": [
+          "confident"
+        ],
+        "properties": {
+          "confident": {
+            "type": "boolean",
+            "description": "Whether it is certainly the same album"
+          },
+          "release": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FoundReleaseDetails",
+                "description": "Nothing if no album is close enough"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
       },
       "ReleasePage": {
         "type": "object",
@@ -6578,6 +7357,10 @@
           "id": {
             "type": "string"
           },
+          "loose": {
+            "type": "boolean",
+            "description": "Whether the song has no album. Then this only holds its own cover, and is\nnot to be shown."
+          },
           "title": {
             "type": "string"
           }
@@ -6599,10 +7382,60 @@
                 "items": {
                   "$ref": "#/components/schemas/Tag"
                 }
+              },
+              "year": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Of the album it is shown with"
               }
             }
           }
         ]
+      },
+      "SongMatch": {
+        "type": "object",
+        "required": [
+          "confident"
+        ],
+        "properties": {
+          "confident": {
+            "type": "boolean",
+            "description": "Whether it is certainly the same song"
+          },
+          "song": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FoundSong",
+                "description": "Nothing if no song is close enough"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SongPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "SongPair": {
         "type": "object",

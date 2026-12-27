@@ -161,7 +161,7 @@ pub async fn get_tag(
         .await?
         .ok_or(ApiError::NotFound)?;
     let releases = sqlx::query_as(AssertSqlSafe(format!(
-        "{RELEASE} WHERE id IN (SELECT release_id FROM release_tracks
+        "{RELEASE} WHERE NOT loose AND id IN (SELECT release_id FROM release_tracks
             LEFT JOIN song_tags ON song_tags.recording_id = release_tracks.recording_id AND tag_id = ?
             GROUP BY release_id HAVING count(tag_id) * 2 >= count(*))
          ORDER BY created_at DESC, id LIMIT 100"
