@@ -29,7 +29,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 | `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, music, covers and unfinished uploads |
 | `CANTUS_CORS_ORIGINS` | none | Comma-separated origins of the web app |
 | `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
-| `CANTUS_WEB_DIR` | none | Built web app to serve, with SPA fallback |
+| `CANTUS_WEB_DIR` | none (image with the web app: `/web`) | Built web app to serve, with SPA fallback |
 | `CANTUS_MIN_FREE_GB` | `5` | Uploads stop when less disk space than this would remain |
 | `CANTUS_FFMPEG` | `ffmpeg` | The program that makes smaller files |
 | `CANTUS_S3_ENDPOINT`, `CANTUS_S3_REGION`, `CANTUS_S3_BUCKET`, `CANTUS_S3_ACCESS_KEY`, `CANTUS_S3_SECRET_KEY` | none | A bucket for the music. Set all or none |
@@ -60,13 +60,21 @@ Uploads use the [tus](https://tus.io) protocol, so they continue after an
 interruption. Unfinished ones are deleted after 7 days. Deleting an album also
 deletes its songs, unless another album uses them.
 
-Large files can get a smaller copy for streaming (Opus, 160 kbps) in `small/`:
-FLAC, anything above 256 kbps and anything from 15 MB, if it saves at least a
-fifth. Whoever uploads an album decides, and administrators can have copies made
-of the rest of the library. `src/library/small.rs` runs ffmpeg for one song at a
-time, on one thread, with the lowest priority and, without a bucket, at most 8
-times as fast as listening. The list survives restarts. Missing copies are made again at the next
-start, so backups can leave them out.
+Songs can get a smaller copy for streaming (Opus, 160 kbps) in `small/`. Whoever
+uploads an album decides whether it is converted, and which originals stay next
+to the copy: FLAC (`keep_lossless`) and MP3 or M4A (`keep_lossy`). If a client
+does not say, they all stay. The web app suggests to keep FLAC and to replace the
+others. Only FLAC and songs above 160 kbps are converted, because others would
+become larger and worse. An original is deleted when its copy is stored, and
+never if converting it had any problem; `/media/audio` then has the copy too.
+Administrators can have copies made of the large songs in the rest of the
+library: FLAC, anything above 256 kbps and anything from 15 MB, if it saves at
+least a fifth. Those originals always stay.
+
+`src/library/small.rs` runs ffmpeg for one song at a time, on one thread, with
+the lowest priority and, without a bucket, at most 8 times as fast as listening.
+The list survives restarts. Missing copies are made again at the next start if
+there is an original.
 
 The image builds a small ffmpeg from Debian's source, with only the parts this
 needs. After changing the ffmpeg command, test with that one too: copy
@@ -74,11 +82,8 @@ needs. After changing the ffmpeg command, test with that one too: copy
 `cargo test`, next to `CANTUS_TEST_FFMPEG`.
 
 With the `CANTUS_S3_` variables, music moves to a bucket in the background
-(`src/library/bucket.rs`) once it is published. Of large files, only the smaller
-copy is stored, unless the uploader also wants to keep the original
-(`keep_originals`; if a client does not say, they are kept). An original is
-deleted when the bucket has the copy, and never if converting it had any problem;
-`/media/audio` then has the smaller copy too. Both addresses redirect to a signed
+(`src/library/bucket.rs`) once it is published. Originals that are not kept are
+deleted when the bucket has the copy. Both media addresses redirect to a signed
 one at the bucket. Files have the same names as in the data directory, and
 smaller copies are named after their original, so that older databases find them. `tests/bucket.rs` uses an imitation of S3; its first lines
 explain how to test with a real one. See
@@ -124,9 +129,9 @@ cantus-server restore         # list the copies
 cantus-server restore <name>  # go back to one, with the server stopped
 ```
 
-Music and covers are not in these copies. Copy `backups/`, `images/` and
-`music/` to another machine; the files have no readable names without the
-database. Deleted music stays on disk longer than the nightly copies do, unless
+Music and covers are not in these copies. Copy `backups/`, `images/`, `music/`
+and `small/` to another machine: some songs are only in `small/`. The files have
+no readable names without the database. Deleted music stays on disk longer than the nightly copies do, unless
 someone chooses "Free space" in the history.
 
 If there is a bucket, the nightly copies also go to `backups/` in it, which keeps
@@ -164,5 +169,102 @@ for ten minutes after a pause. See `src/api/party/friends.rs`.
 
 ## Deployment
 
-[deploy/README.md](deploy/README.md) describes the whole way: a VPS with Docker,
-the web app, backups, restoring and updates.
+One container holds the server and the web app. It listens on **port 8080**, only
+on the machine itself, and a web server in front of it adds HTTPS. This is the
+short version for a VPS that already runs nginx 1.25.1 or newer, Docker and
+Certbot. [deploy/README.md](deploy/README.md) explains every step, setting up the
+machine, backups, restoring, updates, and using Caddy if there is no nginx.
+
+### 1. Build the image
+
+On your own computer, in the folder that contains `cantus-server` and
+`cantus-web`, because compiling needs more memory than a small VPS has. For an
+ARM VPS, add `--platform linux/arm64`.
+
+```sh
+docker build -t cantus-server --target full --build-context web-source=cantus-web cantus-server
+docker save cantus-server | gzip | ssh root@VPS docker load
+rsync -av cantus-server/deploy/ root@VPS:/opt/cantus/ --exclude .env
+```
+
+Without `--target full`, the image has only the server.
+
+### 2. Start it
+
+On the VPS:
+
+```sh
+mkdir -p /srv/cantus && chown 10001:10001 /srv/cantus
+cd /opt/cantus
+cp .env.example .env
+nano .env
+docker compose up -d --no-build
+docker compose logs server               # shows the setup token
+```
+
+In `.env`, remove the `#` before `COMPOSE_FILE=compose.nginx.yaml` and set
+`CANTUS_SERVER_NAME`. The database and covers are in `CANTUS_DATA_PATH`
+(`/srv/cantus`), outside of the container, so they survive updates.
+
+### 3. Choose the port
+
+If something else uses port 8080 on the VPS, change it in two places:
+
+| Where | Default | Example for port 9000 |
+|---|---|---|
+| `/opt/cantus/.env` | `CANTUS_PORT=8080` | `CANTUS_PORT=9000` |
+| the nginx file from step 4 | `proxy_pass http://127.0.0.1:8080;` | `proxy_pass http://127.0.0.1:9000;` |
+
+Then run `docker compose up -d --no-build` and `systemctl reload nginx`. Leave
+`CANTUS_LISTEN` alone: that is the port inside the container, which stays 8080.
+Do not open this port in the firewall. Only 80 and 443 have to be reachable.
+
+Without Docker, the server listens on `127.0.0.1:8080`, which `CANTUS_LISTEN`
+changes.
+
+### 4. Put nginx in front of it
+
+Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`:
+
+```sh
+sed 's/music.example/YOUR.DOMAIN/' /opt/cantus/nginx.conf > /etc/nginx/sites-available/cantus
+ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot --nginx --redirect -d YOUR.DOMAIN
+```
+
+Then open `https://YOUR.DOMAIN` and create your account with the setup token.
+Not earlier: without HTTPS, passwords travel unprotected.
+
+### 5. Keep the music at Backblaze B2 (optional)
+
+Music then moves to a bucket in the background. The database and covers stay on
+the VPS. In Backblaze's web console:
+
+1. Create a **private** bucket that only Cantus uses.
+2. In its lifecycle settings, choose **Keep only the last version**. Otherwise
+   deleted music keeps costing money.
+3. In its CORS rules, share files with one origin, `https://YOUR.DOMAIN`, and
+   apply this to the **S3-compatible API**. Offline downloads and the search for
+   duplicates need it.
+4. Create an application key that may **read and write** this bucket only. The
+   master key does not work. The key itself is only shown once.
+
+In `/opt/cantus/.env`, remove the `#` before these lines and fill them in:
+
+```sh
+CANTUS_S3_ENDPOINT=https://s3.eu-central-003.backblazeb2.com
+CANTUS_S3_REGION=eu-central-003
+CANTUS_S3_BUCKET=your-bucket-name
+CANTUS_S3_ACCESS_KEY=the keyID
+CANTUS_S3_SECRET_KEY=the applicationKey
+```
+
+The endpoint is on the bucket's page, and the region is its middle part. Run
+`docker compose up -d --no-build` again, then add an album. After a few minutes
+its songs are in the bucket, in the folders `small` and `music`; problems are in
+`docker compose logs server`.
+
+The bucket then has the only copy of the music, so
+[copy it to another place](deploy/README.md#music-in-a-bucket) regularly. Other
+providers with an S3-compatible interface work the same way.

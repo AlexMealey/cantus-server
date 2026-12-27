@@ -100,9 +100,8 @@ rsync -av --exclude '/cantus.*' --exclude /uploads root@VPS:/srv/cantus/ cantus-
 This copies the nightly databases first and then all covers and music, so every
 database finds its files. After the first time it only copies what is new. It
 never deletes anything on your PC. The backup contains password hashes and all
-of the music, so keep it private. To save space, add `--exclude /small`, but only
-if you never used a bucket: the server makes missing smaller files again when it
-starts, as long as it has the originals.
+of the music, so keep it private. Do not leave out `small`: it has the only copy
+of every song whose original was not kept.
 
 To make a copy of the database at any time:
 
@@ -164,13 +163,13 @@ such as Backblaze B2 or Cloudflare R2. The database and covers stay on the VPS,
 which then needs little disk space: choose one for its processor, because it
 converts music to Opus.
 
-**With a bucket, only the Opus version of new large files is kept**: of FLAC,
-anything above 256 kbps and anything from 15 MB, if it saves at least a fifth.
-Whoever uploads can tick "Also keep the originals", which is off by default.
-Deleted originals cannot be brought back, so keep your own copy of them. Smaller
-MP3 and M4A files are stored as they are, because converting them again would
-only make them worse. Songs from before you set up the bucket keep their
-originals. iPhones and Macs need iOS 18.4 or Safari 18.4 to play Opus files.
+New songs are converted to Opus unless the uploader unticks that. **FLAC originals
+are kept too, and MP3 and M4A originals are deleted**; the uploader can change
+both for each album. Unticking "Keep the FLAC originals" saves the most space in
+the bucket. Deleted originals cannot be brought back, so keep your own copy of
+them. MP3 and M4A files up to 160 kbps are stored as they are, because converting
+them would make them larger and worse. Songs from before you set up the bucket
+keep their originals. iPhones and Macs need iOS 18.4 or Safari 18.4 to play Opus files.
 
 1. Create a **private** bucket that only this server uses, and a key that may
    list, read, write and delete files in this bucket only.
@@ -220,6 +219,49 @@ Restoring a backup looks for music in the bucket as well.
 feature, stop the server and copy the bucket's `music` and `small` folders into
 `/srv/cantus`. Then run `chown -R 10001:10001 /srv/cantus`, remove the variables
 and start again. Without the files, the server refuses to start.
+
+## Behind nginx
+
+If nginx already runs on the VPS for other sites, it can take Caddy's place. The
+server and the web app are then in one container, which only nginx can reach.
+Follow the steps above with these differences:
+
+**Step 2:** also install nginx 1.25.1 or newer (Debian 13 has it) and Certbot:
+
+```sh
+apt install -y nginx certbot python3-certbot-nginx
+```
+
+**Step 3**, and every update, on the **PC**. There is no web app to copy on its own:
+
+```sh
+docker build -t cantus-server --target full --build-context web-source=cantus-web cantus-server
+docker save cantus-server | gzip | ssh root@VPS docker load
+rsync -av cantus-server/deploy/ root@VPS:/opt/cantus/ --exclude .env
+```
+
+For the monthly update, add `--pull --no-cache` to the first command.
+
+**Step 4:** in `.env`, remove the `#` before `COMPOSE_FILE=compose.nginx.yaml`.
+All `docker compose` commands in this guide then use that file. If something else
+uses port 8080, choose another one with `CANTUS_PORT`, and change it in the nginx
+file too. After starting Cantus, set up nginx:
+
+```sh
+sed 's/music.example/YOUR.DOMAIN/' /opt/cantus/nginx.conf > /etc/nginx/sites-available/cantus
+ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+certbot --nginx --redirect -d YOUR.DOMAIN
+```
+
+Certbot adds HTTPS to that file and renews the certificate by itself. Do not
+create your account before it is done: until then, passwords travel unprotected.
+
+**If Caddy ran here before**, run `docker compose down` in `/opt/cantus` before
+changing `.env`, because both need ports 80 and 443. The data stays.
+
+If nginx runs in a container too, it cannot use `127.0.0.1`. Put both containers
+in one Docker network and use `http://server:8080` in the nginx file.
 
 ## Web app on another host
 

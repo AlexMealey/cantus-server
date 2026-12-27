@@ -1,0 +1,36 @@
+# Cantus behind an nginx that already runs on this machine: one container with the
+# server and the web app. Used with `COMPOSE_FILE=compose.nginx.yaml` in .env.
+name: cantus
+
+services:
+  server:
+    build:
+      context: ..
+      target: full
+      additional_contexts:
+        web-source: ../../cantus-web
+    image: cantus-server
+    restart: unless-stopped
+    environment:
+      CANTUS_SERVER_NAME: ${CANTUS_SERVER_NAME:-}
+      CANTUS_CORS_ORIGINS: ${CANTUS_CORS_ORIGINS:-}
+      # nginx is the only way in: the port below is closed to other machines.
+      CANTUS_BEHIND_PROXY: "true"
+      CANTUS_LOG: ${CANTUS_LOG:-}
+      CANTUS_S3_ENDPOINT: ${CANTUS_S3_ENDPOINT:-}
+      CANTUS_S3_REGION: ${CANTUS_S3_REGION:-}
+      CANTUS_S3_BUCKET: ${CANTUS_S3_BUCKET:-}
+      CANTUS_S3_ACCESS_KEY: ${CANTUS_S3_ACCESS_KEY:-}
+      CANTUS_S3_SECRET_KEY: ${CANTUS_S3_SECRET_KEY:-}
+    ports:
+      - "127.0.0.1:${CANTUS_PORT:-8080}:8080"
+    volumes:
+      - ${CANTUS_DATA_PATH:-data}:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: local
+
+volumes:
+  data:

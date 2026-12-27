@@ -33,7 +33,7 @@ RUN apt-get source ffmpeg \
     && strip ffmpeg \
     && install -D ffmpeg /out/ffmpeg
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim AS server
 # The certificates are for looking up music online.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -49,3 +49,19 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --start-interval=1s \
     CMD ["cantus-server", "healthcheck"]
 ENTRYPOINT ["cantus-server"]
+
+# The web app, from the folder that `--build-context web-source=` names. Its files
+# are the same for every processor.
+FROM --platform=$BUILDPLATFORM node:22-trixie-slim AS web
+RUN npm install --global corepack@latest && corepack enable
+WORKDIR /build
+COPY --from=web-source . .
+RUN pnpm install --frozen-lockfile && pnpm build
+
+# With `--target full`: the server and the web app in one image.
+FROM server AS full
+COPY --from=web /build/build /web
+ENV CANTUS_WEB_DIR=/web
+
+# Without it: only the server.
+FROM server
