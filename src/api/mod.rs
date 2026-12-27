@@ -56,8 +56,12 @@ use crate::{
 impl AppState {
     /// Problems are logged; the hourly run tries again.
     pub async fn maintain(&self) {
-        if let Err(error) = self.backups.nightly(&self.db, now()).await {
-            tracing::error!(error = format!("{error:#}"), "cannot back up the database");
+        match self.backups.nightly(&self.db, now()).await {
+            Ok(true) => self.library.wake_backups(),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(error = format!("{error:#}"), "cannot back up the database")
+            }
         }
         self.clean_up().await;
     }

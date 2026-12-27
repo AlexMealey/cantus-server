@@ -62,6 +62,11 @@ async fn upload(server: &Server, root: &Device, name: &str, bytes: &[u8]) -> Val
 }
 
 async fn publish(server: &Server, root: &Device, uploads: &[Value], smaller: bool) -> Value {
+    // Older web apps do not say anything about originals, so those stay.
+    publish_with(server, root, uploads, json!({"make_smaller": smaller})).await
+}
+
+async fn publish_with(server: &Server, root: &Device, uploads: &[Value], choice: Value) -> Value {
     let tracks: Vec<_> = uploads
         .iter()
         .enumerate()
@@ -70,8 +75,11 @@ async fn publish(server: &Server, root: &Device, uploads: &[Value], smaller: boo
                 "title": format!("Song {index}"), "artists": ["Noise"]})
         })
         .collect();
-    let release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"],
-        "tracks": tracks, "make_smaller": smaller});
+    let mut release = json!({"title": "Loud", "kind": "album", "artists": ["Noise"],
+        "tracks": tracks});
+    for (name, value) in choice.as_object().unwrap() {
+        release[name] = value.clone();
+    }
     let (status, album) = server
         .call("POST", "/releases", &root.access, release)
         .await;
@@ -122,6 +130,7 @@ async fn copies_are_made_of_every_format_and_streamed() {
     }
     for (upload, offered) in uploads.iter().zip([true, true, false, true, false]) {
         assert_eq!(upload["smaller_size"].is_i64(), offered, "{upload}");
+        assert_eq!(upload["original_optional"], offered, "{upload}");
     }
     let originals = server.files("music");
     let before: Vec<_> = originals
@@ -275,6 +284,161 @@ async fn copies_survive_restarts_and_go_with_their_song() {
     server.empty_trash().await;
     assert!(server.files("small").is_empty());
     assert!(server.files("music").is_empty());
+}
+
+/// The formats of the originals on the disk
+fn originals(server: &Server) -> Vec<String> {
+    let files = server.files("music");
+    let mut formats: Vec<_> = files
+        .iter()
+        .map(|path| path.extension().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    formats.sort();
+    formats
+}
+
+#[tokio::test]
+async fn each_kind_of_original_can_be_kept_or_replaced() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let converter = converter(&ffmpeg);
+    for (lossless, lossy, left) in [
+        (true, false, &["flac", "mp3"][..]),
+        (false, true, &["mp3", "mp3"]),
+        (false, false, &["mp3"]),
+    ] {
+        let (server, root) = set_up(&converter).await;
+        let mut uploads = Vec::new();
+        for (name, options, offered) in [
+            ("a.flac", &[][..], true),
+            // Not large, but Opus still saves something.
+            ("b.mp3", &["-b:a", "192k"], true),
+            // This one would become larger, so it always stays.
+            ("c.mp3", &["-b:a", "128k"], false),
+        ] {
+            let song = upload(&server, &root, name, &noise(&ffmpeg, name, options)).await;
+            assert_eq!(song["original_optional"], offered, "{song}");
+            uploads.push(song);
+        }
+        let choice = json!({"make_smaller": true, "keep_lossless": lossless, "keep_lossy": lossy});
+        let made = publish_with(&server, &root, &uploads, choice).await;
+        assert_eq!(originals(&server).len(), 3, "until there are copies");
+        let status = work(&server, &root).await;
+        assert_eq!(
+            (&status["ready"], &status["failed"]),
+            (&json!(2), &json!(0))
+        );
+        // The worker deletes the last one just after that.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while originals(&server) != left {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{:?}",
+                originals(&server)
+            );
+            let state = &server.state;
+            let work = state.small.work(&state.library, &server.db);
+            let _ = tokio::time::timeout(Duration::from_millis(100), work).await;
+        }
+        assert_eq!(server.files("small").len(), 2);
+
+        let found = album(&server, &root, &made).await;
+        let token = server.media_token(&root).await;
+        for (index, format, kept) in [(0, "flac", lossless), (1, "mp3", lossy), (2, "mp3", true)] {
+            let audio = &found["tracks"][index]["audio"];
+            assert_eq!(
+                audio["format"],
+                if kept { format } else { "opus" },
+                "{audio}"
+            );
+            let has_copy = kept && index < 2;
+            assert_eq!(audio["small_size"].is_i64(), has_copy, "{audio}");
+            let id = audio["id"].as_str().unwrap();
+            let address = format!("/api/v1/media/audio/{id}?token={token}");
+            let reply = server.raw("GET", &address, &[], Body::empty()).await;
+            assert_eq!(reply.status(), 200);
+            assert_eq!(
+                header(&reply, "content-length") as u64,
+                audio["size"].as_u64().unwrap()
+            );
+            let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.starts_with(b"OggS"), !kept);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replaced_originals_survive_restarts_and_older_databases() {
+    let Some(ffmpeg) = ffmpeg() else { return };
+    let converter = converter(&ffmpeg);
+    let (server, root) = set_up(&converter).await;
+    let bytes = noise(&ffmpeg, "a.flac", &[]);
+    let song = upload(&server, &root, "a.flac", &bytes).await;
+    let choice = json!({"make_smaller": true, "keep_lossless": false});
+    let made = publish_with(&server, &root, &[song], choice).await;
+    let original = server.files("music").remove(0);
+    let gone = async |server: &Server| {
+        let state = &server.state;
+        let done = async {
+            while original.exists() || server.get(&root, "/small-files").await["ready"] != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            () = state.small.work(&state.library, &server.db) => panic!("the worker stopped"),
+            () = done => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("too slow"),
+        }
+        let state: String = sqlx::query_scalar("SELECT original FROM audio_files")
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+        assert_eq!(state, "gone");
+        assert_eq!(server.files("small").len(), 1);
+    };
+    gone(&server).await;
+
+    // Stopped just before the file was deleted
+    let flac = bytes;
+    std::fs::write(&original, &flac).unwrap();
+    server.db.close().await;
+    let server = start(server.data, &converter).await;
+    gone(&server).await;
+
+    // A database from before the copy was made finds it, without the original.
+    for sql in [
+        "UPDATE small_files SET state = 'waiting', size = NULL",
+        "UPDATE audio_files SET original = 'drop'",
+    ] {
+        sqlx::query(sql).execute(&server.db).await.unwrap();
+    }
+    gone(&server).await;
+    let audio = album(&server, &root, &made).await["tracks"][0]["audio"].clone();
+    assert_eq!(audio["format"], "opus");
+
+    // The copy is lost, but may come back: the song is not given up.
+    let copy = server.files("small").remove(0);
+    let bytes = std::fs::read(&copy).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    server.db.close().await;
+    let server = start(server.data, &converter).await;
+    assert_eq!(work(&server, &root).await["ready"], 1);
+    std::fs::write(&copy, bytes).unwrap();
+    assert_eq!(
+        album(&server, &root, &made).await["tracks"][0]["audio"],
+        audio
+    );
+
+    // Someone brings back files from before that, without the copy.
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::write(&original, &flac).unwrap();
+    server.db.close().await;
+    let server = start(server.data, &converter).await;
+    gone(&server).await;
+    assert!(copy.is_file(), "made again before the original goes");
+
+    server.delete(&root, &made).await;
+    server.empty_trash().await;
+    assert!(server.files("small").is_empty());
 }
 
 #[tokio::test]

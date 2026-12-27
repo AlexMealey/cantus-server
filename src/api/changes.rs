@@ -50,7 +50,7 @@ pub async fn list_changes(
     let changes = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT changes.id, kind, summary, username, changes.created_at,
             changes.created_at + {LIFETIME} AS expires_at, {BLOCKERS} AS blockers,
-            (SELECT coalesce(sum(size), 0) FROM audio_files WHERE id IN
+            (SELECT coalesce(sum(size), 0) FROM playable_files WHERE id IN
                 (SELECT id FROM change_refs WHERE change_id = changes.id AND kind = 'audio')
              AND id NOT IN (SELECT audio_file_id FROM recordings)) AS kept_bytes
          FROM changes JOIN users ON users.id = user_id

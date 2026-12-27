@@ -1,6 +1,7 @@
 //! Files on disk, and keeping them in step with the database.
 
 pub mod audio;
+pub mod bucket;
 pub mod fingerprint;
 pub mod history;
 pub mod related;
@@ -39,6 +40,20 @@ pub fn stored_path(dir: &Path, folder: &str, hash: &str, extension: &str) -> Pat
     dir.join(folder).join(&hash[..2]).join(name)
 }
 
+/// Smaller copies are apart, because they can usually be made again.
+fn folder(format: &str) -> &'static str {
+    if format == "opus" { "small" } else { "music" }
+}
+
+pub fn mime(format: &str) -> &'static str {
+    match format {
+        "flac" => "audio/flac",
+        "mp3" => "audio/mpeg",
+        "opus" => "audio/ogg",
+        _ => "audio/mp4",
+    }
+}
+
 pub struct Library {
     dir: PathBuf,
     /// Space that uploads must leave free.
@@ -50,6 +65,8 @@ pub struct Library {
     /// Checking a file reads all of it. One at a time suits a hard disk.
     pub processing: Semaphore,
     writing: Mutex<HashSet<String>>,
+    /// Where music goes, if there is one.
+    pub bucket: Option<bucket::Bucket>,
 }
 
 impl Library {
@@ -72,7 +89,22 @@ impl Library {
             files: Default::default(),
             processing: Semaphore::new(1),
             writing: Default::default(),
+            bucket: None,
         })
+    }
+
+    /// Call when songs may be ready to move to the bucket.
+    pub fn wake_bucket(&self) {
+        if let Some(bucket) = &self.bucket {
+            bucket.wake();
+        }
+    }
+
+    /// Call when there is a new nightly backup.
+    pub fn wake_backups(&self) {
+        if let Some(bucket) = &self.bucket {
+            bucket.wake_backups();
+        }
     }
 
     pub fn upload_path(&self, id: &str) -> PathBuf {
@@ -80,12 +112,12 @@ impl Library {
     }
 
     pub fn audio_path(&self, sha256: &str, format: &str) -> PathBuf {
-        self.stored("music", sha256, format)
+        self.stored(folder(format), sha256, format)
     }
 
     /// The smaller copy of an audio file, named after the original.
     pub fn small_path(&self, sha256: &str) -> PathBuf {
-        self.stored("small", sha256, "opus")
+        self.audio_path(sha256, "opus")
     }
 
     pub fn image_path(&self, id: &str, format: &str) -> PathBuf {
@@ -129,6 +161,7 @@ impl Library {
             .execute(db)
             .await?;
 
+        let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
         let audio: Vec<(String, String)> = sqlx::query_as(
             "DELETE FROM audio_files
              WHERE NOT EXISTS (SELECT 1 FROM recordings WHERE audio_file_id = audio_files.id)
@@ -136,8 +169,24 @@ impl Library {
                AND id NOT IN (SELECT id FROM change_refs WHERE kind = 'audio')
              RETURNING sha256, format",
         )
-        .fetch_all(db)
+        .fetch_all(&mut *transaction)
         .await?;
+        if self.bucket.is_some() {
+            for (hash, format) in &audio {
+                sqlx::query(
+                    "INSERT INTO bucket_leftovers VALUES (?1, ?2), (?1, 'opus')
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(hash)
+                .bind(format)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+        transaction.commit().await?;
+        if !audio.is_empty() {
+            self.wake_bucket();
+        }
         stale.extend(
             audio
                 .iter()
@@ -181,6 +230,15 @@ impl Library {
             }
         }
         Ok(())
+    }
+}
+
+async fn remove(path: &Path) -> anyhow::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
     }
 }
 

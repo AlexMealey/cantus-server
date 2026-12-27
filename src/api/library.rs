@@ -22,17 +22,15 @@ use super::{
 use crate::{
     auth::{now, permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::{
-        hex, history, search,
-        small::{self, SIZE as SMALL_SIZE},
-    },
+    library::{hex, history, search, small},
 };
 
 #[derive(Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct AudioInfo {
-    /// Use at `/media/audio/{id}`. A file never changes, so it can be cached.
+    /// Use at `/media/audio/{id}`. It changes at most once: when only the smaller
+    /// copy is kept, that is there instead.
     id: String,
-    /// `flac`, `mp3` or `m4a`
+    /// `flac`, `mp3`, `m4a`, or `opus` if only the smaller copy was kept
     format: String,
     /// Bytes
     size: i64,
@@ -291,6 +289,17 @@ pub struct NewRelease {
     /// Also make smaller copies of songs with a `smaller_size`, in the background
     #[serde(default)]
     make_smaller: bool,
+    /// If false, the FLAC originals of uploads with `original_optional` are deleted
+    /// once their smaller copy is stored. Needs `make_smaller`.
+    #[serde(default = "yes")]
+    keep_lossless: bool,
+    /// The same for the originals in other formats
+    #[serde(default = "yes")]
+    keep_lossy: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -411,11 +420,16 @@ pub async fn create_release(
     }
     search::index_release(&mut db, &release_id).await?;
     if input.make_smaller && state.small.available {
-        small::request_release(&mut db, &release_id).await?;
+        let keep = small::Keep {
+            lossless: input.keep_lossless,
+            lossy: input.keep_lossy,
+        };
+        small::request_release(&mut db, &release_id, keep).await?;
     }
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
     state.small.wake();
+    state.library.wake_bucket();
     Ok(Json(details))
 }
 
@@ -528,13 +542,13 @@ pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<Release
                 (SELECT artists.id, artists.name FROM recording_credits
                  JOIN artists ON artists.id = artist_id
                  WHERE recording_id = recordings.id ORDER BY position)) AS artists,
-            json_object('id', audio_files.id, 'format', format, 'size', size,
+            json_object('id', playable_files.id, 'format', format, 'size', size,
                 'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
-                'channels', channels, 'bit_depth', bit_depth, 'small_size', {SMALL_SIZE}) AS audio,
+                'channels', channels, 'bit_depth', bit_depth, 'small_size', small_size) AS audio,
             {TAGS} AS tags
          FROM release_tracks
          JOIN recordings ON recordings.id = recording_id
-         JOIN audio_files ON audio_files.id = audio_file_id
+         JOIN playable_files ON playable_files.id = audio_file_id
          WHERE release_id = ? ORDER BY disc, number",
     )))
     .bind(id)

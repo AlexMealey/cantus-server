@@ -1465,7 +1465,7 @@
           "media"
         ],
         "summary": "Stream a song",
-        "description": "Supports byte ranges.",
+        "description": "Supports byte ranges. The file may be at another address, which works for\n12 to 24 hours. If only the smaller copy was kept, this is that one.",
         "operationId": "getAudio",
         "parameters": [
           {
@@ -1498,6 +1498,9 @@
             "content": {
               "audio/*": {}
             }
+          },
+          "307": {
+            "description": "`Location` holds the address of the file"
           },
           "4XX": {
             "description": "Invalid token or no such file",
@@ -1564,7 +1567,7 @@
           "media"
         ],
         "summary": "Stream the smaller copy of a song",
-        "description": "Only for songs with a `small_size`. Supports byte ranges.",
+        "description": "Only for songs that have one. Supports byte ranges. The file may be at another\naddress, which works for 12 to 24 hours.",
         "operationId": "getSmallAudio",
         "parameters": [
           {
@@ -1598,6 +1601,9 @@
             "content": {
               "audio/ogg": {}
             }
+          },
+          "307": {
+            "description": "`Location` holds the address of the file"
           },
           "4XX": {
             "description": "Invalid token or no such file",
@@ -3192,7 +3198,7 @@
           "system"
         ],
         "summary": "Stop making smaller files",
-        "description": "Forgets all songs that are waiting. Finished files stay.",
+        "description": "Forgets all songs that are waiting, and keeps their originals. Finished files stay.",
         "operationId": "stopSmallFiles",
         "responses": {
           "204": {
@@ -3998,11 +4004,11 @@
           },
           "format": {
             "type": "string",
-            "description": "`flac`, `mp3` or `m4a`"
+            "description": "`flac`, `mp3`, `m4a`, or `opus` if only the smaller copy was kept"
           },
           "id": {
             "type": "string",
-            "description": "Use at `/media/audio/{id}`. A file never changes, so it can be cached."
+            "description": "Use at `/media/audio/{id}`. It changes at most once: when only the smaller\ncopy is kept, that is there instead."
           },
           "sample_rate": {
             "type": "integer",
@@ -5039,6 +5045,14 @@
               "tracks"
             ],
             "properties": {
+              "keep_lossless": {
+                "type": "boolean",
+                "description": "If false, the FLAC originals of uploads with `original_optional` are deleted\nonce their smaller copy is stored. Needs `make_smaller`."
+              },
+              "keep_lossy": {
+                "type": "boolean",
+                "description": "The same for the originals in other formats"
+              },
               "make_smaller": {
                 "type": "boolean",
                 "description": "Also make smaller copies of songs with a `smaller_size`, in the background"
@@ -6872,7 +6886,8 @@
           "filename",
           "size",
           "received",
-          "state"
+          "state",
+          "original_optional"
         ],
         "properties": {
           "audio": {
@@ -6908,6 +6923,10 @@
           "id": {
             "type": "string"
           },
+          "original_optional": {
+            "type": "boolean",
+            "description": "Whether the smaller copy can replace the original; see `keep_lossless` and `keep_lossy`"
+          },
           "received": {
             "type": "integer",
             "format": "int64"
@@ -6922,7 +6941,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "About how large a smaller copy would be. Missing if it is not worth making\none, there is one already, or this server cannot."
+            "description": "About how large a smaller copy would be. Missing if it would not be smaller,\nthere is one already, or this server cannot make one."
           },
           "state": {
             "$ref": "#/components/schemas/UploadState"

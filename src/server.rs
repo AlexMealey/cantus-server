@@ -23,7 +23,11 @@ use crate::{
     config::Config,
     db,
     error::ApiError,
-    library::{Library, small::Smaller},
+    library::{
+        Library,
+        bucket::{self, Bucket},
+        small::Smaller,
+    },
     lookup::Lookup,
     web::WebApp,
 };
@@ -46,6 +50,11 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
     if let Some(token) = &setup_token {
         tracing::warn!("no accounts yet; create the administrator with setup token {token}");
     }
+    let mut library = Library::open(&config.data_dir, config.min_free, &db).await?;
+    match &config.s3 {
+        Some(settings) => library.bucket = Some(Bucket::new(settings)?),
+        None => bucket::check_absent(&library, &db).await?,
+    }
     let state = AppState {
         server: ServerInfo {
             id: db::server_id(&db).await?,
@@ -53,7 +62,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
             version: env!("CARGO_PKG_VERSION").into(),
             setup_required,
         },
-        library: Arc::new(Library::open(&config.data_dir, config.min_free, &db).await?),
+        library: Arc::new(library),
         small: Arc::new(Smaller::new(&config.ffmpeg).await),
         lookup: Arc::new(Lookup::new(&config.services)?),
         backups: Arc::new(Backups::new(&config.data_dir)),
@@ -164,6 +173,16 @@ pub async fn run(
         app.db.clone(),
     );
     let shrinking = tokio::spawn(async move { small.work(&library, &db).await });
+    let state = app.state.clone();
+    let moving = tokio::spawn(async move {
+        if let Some(bucket) = &state.library.bucket {
+            let shrinking = state.small.available;
+            tokio::join!(
+                bucket.work(&state.library, &state.db, shrinking),
+                bucket.copy_backups(&state.backups),
+            );
+        }
+    });
     let state = app.state;
     let cleaning = tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -197,7 +216,9 @@ pub async fn run(
     cleaning.abort();
     // Starts the current song again next time.
     shrinking.abort();
+    moving.abort();
     let _ = shrinking.await;
+    let _ = moving.await;
     app.db.close().await;
     tracing::info!("stopped");
     Ok(())

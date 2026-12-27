@@ -29,7 +29,7 @@ use crate::{
     error::{ApiError, ErrorBody},
     library::{
         audio::{self, InspectError},
-        small::{BYTES_PER_MS, SIZE as SMALL_SIZE, WORTHWHILE},
+        small::{BYTES_PER_MS, CONVERTIBLE},
     },
 };
 
@@ -76,9 +76,11 @@ pub struct Upload {
     audio: Option<AudioInfo>,
     /// The song that already has exactly this audio. Publishing links to it.
     existing: Option<Existing>,
-    /// About how large a smaller copy would be. Missing if it is not worth making
-    /// one, there is one already, or this server cannot.
+    /// About how large a smaller copy would be. Missing if it would not be smaller,
+    /// there is one already, or this server cannot make one.
     smaller_size: Option<i64>,
+    /// Whether the smaller copy can replace the original; see `keep_lossless` and `keep_lossy`
+    original_optional: bool,
 }
 
 fn check_version(headers: &HeaderMap) -> Result<(), ApiError> {
@@ -431,20 +433,18 @@ pub async fn get_upload(
     let mut db = state.db.acquire().await?;
     let (audio, existing) = match &upload.audio_file_id {
         Some(file) => (
-            sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT *, {SMALL_SIZE} AS small_size FROM audio_files WHERE id = ?"
-            )))
-            .bind(file)
-            .fetch_optional(&mut *db)
-            .await?,
+            sqlx::query_as("SELECT * FROM playable_files WHERE id = ?")
+                .bind(file)
+                .fetch_optional(&mut *db)
+                .await?,
             find_existing(&mut db, file).await?,
         ),
         None => (None, None),
     };
-    let smaller_size = match &upload.audio_file_id {
+    let smaller_size: Option<i64> = match &upload.audio_file_id {
         Some(file) if state.small.available => {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT duration_ms * {BYTES_PER_MS} FROM audio_files WHERE id = ? AND {WORTHWHILE}
+                "SELECT duration_ms * {BYTES_PER_MS} FROM audio_files WHERE id = ? AND {CONVERTIBLE}
                  AND id NOT IN (SELECT audio_file_id FROM small_files)"
             )))
             .bind(file)
@@ -454,6 +454,7 @@ pub async fn get_upload(
         _ => None,
     };
     Ok(Json(Upload {
+        original_optional: smaller_size.is_some() && existing.is_none(),
         id: upload.id,
         filename: upload.filename,
         size: upload.size,

@@ -11,17 +11,20 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+use futures_util::{StreamExt, stream};
 use sqlx::{Connection, SqliteConnection, SqlitePool};
 
 use crate::{
     auth::now,
     db::{self, MIGRATOR},
+    library::bucket,
+    s3::Storage,
 };
 
-const NIGHTLY: &str = "cantus-";
+pub const NIGHTLY: &str = "cantus-";
 const BEFORE_UPDATE: &str = "before-update-";
 const BEFORE_RESTORE: &str = "before-restore-";
-const KEEP_NIGHTLY: usize = 14;
+pub const KEEP_NIGHTLY: usize = 14;
 const KEEP_BEFORE_UPDATE: usize = 3;
 /// Hour of the day (UTC) after which a new nightly copy is made.
 const NIGHT: i64 = 3;
@@ -72,6 +75,10 @@ impl Backups {
     pub fn latest_nightly(&self) -> io::Result<Option<Backup>> {
         let mut all = self.list()?.into_iter();
         Ok(all.find(|backup| backup.name.starts_with(NIGHTLY)))
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
     }
 
     /// Makes today's copy if it is due. Called every hour, so that a server
@@ -211,15 +218,21 @@ pub struct Restored {
     pub previous: Option<PathBuf>,
     pub accounts: i64,
     pub songs: i64,
-    /// Music and covers that the backup expects but which are not on the disk
+    /// Music and covers that the backup expects but which are neither on the disk nor in the bucket
     pub missing: Vec<PathBuf>,
+    /// Why the bucket could not be asked about more missing files
+    pub bucket_error: Option<anyhow::Error>,
 }
 
 /// Replaces the database with a backup. The previous one is kept.
 ///
 /// Everyone has to sign in again and open links stop working: the backup may
 /// contain some that were revoked or used since.
-pub async fn restore(data_dir: &Path, name: &str) -> anyhow::Result<Restored> {
+pub async fn restore(
+    data_dir: &Path,
+    name: &str,
+    bucket: Option<&Storage>,
+) -> anyhow::Result<Restored> {
     let _lock = lock(data_dir)?;
     let backups = Backups::new(data_dir);
     let source = backups.find(name)?;
@@ -238,7 +251,7 @@ pub async fn restore(data_dir: &Path, name: &str) -> anyhow::Result<Restored> {
         .context("the backup is damaged, or the disk is full")?;
     db.close().await?;
     let mut db = open(&prepared).await?;
-    let checked = prepare(&mut db, data_dir).await;
+    let checked = prepare(&mut db, data_dir, bucket).await;
     db.close().await?;
     let mut restored = match checked {
         Ok(restored) => restored,
@@ -278,7 +291,11 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<Restored> {
+async fn prepare(
+    db: &mut SqliteConnection,
+    data_dir: &Path,
+    bucket: Option<&Storage>,
+) -> anyhow::Result<Restored> {
     let health: String = sqlx::query_scalar("PRAGMA integrity_check(1)")
         .fetch_one(&mut *db)
         .await?;
@@ -295,13 +312,16 @@ async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<R
     for (table, sql) in [
         ("sessions", "DELETE FROM sessions"),
         ("links", "DELETE FROM links"),
+        // Later versions of the library may need these files.
+        ("bucket_leftovers", "DELETE FROM bucket_leftovers"),
     ] {
         if has_table(db, table).await? {
             sqlx::query(sql).execute(&mut *db).await?;
         }
     }
 
-    let mut files: Vec<(String, String, String)> = Vec::new();
+    // Of songs whose original is not kept, one of two files is enough.
+    let mut files: Vec<(String, String, String, bool)> = Vec::new();
     let (mut accounts, mut songs) = (0, 0);
     if has_table(db, "users").await? {
         accounts = sqlx::query_scalar("SELECT count(*) FROM users")
@@ -312,21 +332,57 @@ async fn prepare(db: &mut SqliteConnection, data_dir: &Path) -> anyhow::Result<R
         songs = sqlx::query_scalar("SELECT count(*) FROM recordings")
             .fetch_one(&mut *db)
             .await?;
-        files = sqlx::query_as(
-            "SELECT 'music', sha256, format FROM audio_files
-             UNION ALL SELECT 'images', id, format FROM images",
+        let optional: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('audio_files') WHERE name = 'original')",
         )
+        .fetch_one(&mut *db)
+        .await?;
+        files = sqlx::query_as(if optional {
+            "SELECT 'music', sha256, format, original <> 'keep' FROM audio_files
+             UNION ALL SELECT 'images', id, format, 0 FROM images"
+        } else {
+            "SELECT 'music', sha256, format, 0 FROM audio_files
+             UNION ALL SELECT 'images', id, format, 0 FROM images"
+        })
         .fetch_all(&mut *db)
         .await?;
     }
-    let paths = files
-        .iter()
-        .map(|(folder, hash, format)| crate::library::stored_path(data_dir, folder, hash, format));
+    let (mut missing, mut elsewhere) = (Vec::new(), Vec::new());
+    for (folder, hash, format, optional) in files {
+        let path = crate::library::stored_path(data_dir, &folder, &hash, &format);
+        let small = crate::library::stored_path(data_dir, "small", &hash, "opus");
+        if path.is_file() || optional && small.is_file() {
+            continue;
+        }
+        match bucket {
+            Some(bucket) if folder == "music" => elsewhere.push(async move {
+                let mut size = bucket.size(&bucket::key(&hash, &format)).await;
+                if optional && matches!(size, Ok(None)) {
+                    size = bucket.size(&bucket::key(&hash, "opus")).await;
+                }
+                (size, path)
+            }),
+            _ => missing.push(path),
+        }
+    }
+    let mut bucket_error = None;
+    let mut replies = stream::iter(elsewhere).buffer_unordered(16);
+    while let Some((size, path)) = replies.next().await {
+        match size {
+            Ok(Some(_)) => {}
+            Ok(None) => missing.push(path),
+            Err(error) => {
+                bucket_error = Some(error);
+                break;
+            }
+        }
+    }
     Ok(Restored {
         previous: None,
         accounts,
         songs,
-        missing: paths.filter(|path| !path.is_file()).collect(),
+        missing,
+        bucket_error,
     })
 }
 

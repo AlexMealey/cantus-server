@@ -91,7 +91,7 @@ pub async fn make_small_files(
 
 /// Stop making smaller files
 ///
-/// Forgets all songs that are waiting. Finished files stay.
+/// Forgets all songs that are waiting, and keeps their originals. Finished files stay.
 #[utoipa::path(
     delete, path = "/small-files", operation_id = "stopSmallFiles", tag = "system",
     security(("bearer" = [])),
@@ -105,8 +105,12 @@ pub async fn stop_small_files(
     user: CurrentUser,
 ) -> Result<StatusCode, ApiError> {
     user.require_admin()?;
+    let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("DELETE FROM small_files WHERE state = 'waiting'")
-        .execute(&state.db)
+        .execute(&mut *db)
         .await?;
+    small::keep_originals(&mut db).await?;
+    db.commit().await?;
+    state.library.wake_bucket();
     Ok(StatusCode::NO_CONTENT)
 }
