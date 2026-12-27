@@ -191,10 +191,12 @@ music on the VPS too, skip this step. In Backblaze's web console:
 
 ### 2. Clone both repositories and start
 
-On the VPS, as root:
+On the VPS, in any folder you like. Both repositories have to be next to each
+other:
 
 ```sh
-cd /opt && git clone git@github.com:AlexMealey/cantus-server.git && git clone git@github.com:AlexMealey/cantus-web.git
+git clone https://github.com/AlexMealey/cantus-server.git
+git clone https://github.com/AlexMealey/cantus-web.git
 cantus-server/deploy/setup.sh
 ```
 
@@ -209,15 +211,16 @@ Backblaze it needs four things:
 | keyID | Shown with the new application key |
 | applicationKey | The same. It stays hidden while you paste it |
 
-It checks that the bucket accepts the key, saves everything in `deploy/.env`,
-builds the image, starts the container and shows the setup token. Run it again
-to change the storage. The database and covers are in `/srv/cantus`, outside of
-the container, so they survive updates.
+It checks that the bucket accepts the key. Then it asks for the folder of the
+database and covers: `/srv/cantus`, unless you enter another one. That folder is
+outside of the container, so it survives updates. The script saves everything in
+`deploy/.env`, builds the image, starts the container and shows the setup token.
+Run it again to change the storage. It uses `sudo` to create that folder if you are not root,
+and you need to be allowed to use Docker.
 
-If GitHub refuses the SSH address, add a
-[deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
-for each repository, or clone with `https://github.com/AlexMealey/…` if they are
-public.
+If the repositories are private, GitHub asks for a username and a
+[token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token)
+that may read them, instead of a password.
 
 **Building needs a few GB of memory.** For a smaller VPS, build on your own
 computer, in the folder that contains both repositories, and copy the image. For
@@ -232,10 +235,11 @@ Then run `cantus-server/deploy/setup.sh --no-build` on the VPS.
 
 ### 3. Put nginx in front of it
 
-Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`:
+Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`. As root, in the
+folder with both repositories:
 
 ```sh
-sed 's/music.example/YOUR.DOMAIN/' /opt/cantus-server/deploy/nginx.conf > /etc/nginx/sites-available/cantus
+sed 's/music.example/YOUR.DOMAIN/' cantus-server/deploy/nginx.conf > /etc/nginx/sites-available/cantus
 ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 certbot --nginx --redirect -d YOUR.DOMAIN
@@ -250,10 +254,10 @@ If something else uses port 9090 on the VPS, change it in two places:
 
 | Where | Default | Example for port 9000 |
 |---|---|---|
-| `/opt/cantus-server/deploy/.env` | `#CANTUS_PORT=9090` | `CANTUS_PORT=9000` |
+| `cantus-server/deploy/.env` | `#CANTUS_PORT=9090` | `CANTUS_PORT=9000` |
 | `/etc/nginx/sites-available/cantus` | `proxy_pass http://127.0.0.1:9090;` | `proxy_pass http://127.0.0.1:9000;` |
 
-Then run `docker compose up -d --no-build` in `/opt/cantus-server/deploy` and
+Then run `docker compose up -d --no-build` in `cantus-server/deploy` and
 `systemctl reload nginx`. Leave `CANTUS_LISTEN` alone: that is the port inside the
 container. Do not open this port in the firewall. Only 80 and 443 have to be
 reachable. Without Docker, the server also listens on `127.0.0.1:9090`, which
@@ -261,8 +265,10 @@ reachable. Without Docker, the server also listens on `127.0.0.1:9090`, which
 
 ### Updating
 
+In the folder with both repositories:
+
 ```sh
-cd /opt && git -C cantus-server pull && git -C cantus-web pull
+git -C cantus-server pull && git -C cantus-web pull
 cd cantus-server/deploy && docker compose up -d --build
 ```
 

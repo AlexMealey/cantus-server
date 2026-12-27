@@ -225,8 +225,8 @@ and start again. Without the files, the server refuses to start.
 If nginx already runs on the VPS for other sites, it can take Caddy's place. The
 server and the web app are then in one container, which only nginx can reach.
 The [short version](../README.md#deployment) does this with a script, `setup.sh`,
-from a clone in `/opt/cantus-server`. Commands in this guide for `/opt/cantus`
-then belong in `/opt/cantus-server/deploy`. To do it by hand, follow the steps
+from a clone in any folder. Commands in this guide for `/opt/cantus` then belong in
+its `cantus-server/deploy`. To do it by hand, follow the steps
 above with these differences:
 
 **Step 2:** also install nginx 1.25.1 or newer (Debian 13 has it) and Certbot:

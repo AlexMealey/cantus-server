@@ -133,6 +133,24 @@ else
 	done
 fi
 
+# Where the database and covers are. Only asked at first, because changing it later
+# would look like losing everything.
+data=$(saved CANTUS_DATA_PATH)
+if [ ! -f .env ]; then
+	while :; do
+		ask data 'Folder for the database, the covers, and the music that stays here' /srv/cantus
+		if [[ $data != /?* || $data =~ [[:space:]:\'\"\\] ]]; then
+			echo 'Enter a path that starts with / and has no spaces, colons or quotes.'
+		elif [ -e "$data" ] && [ ! -d "$data" ]; then
+			echo 'That is a file.'
+		elif [ -d "$data" ] && [ "$(stat -c %u "$data")" != 10001 ] && [ -n "$(ls -A "$data" 2>&1)" ]; then
+			echo 'That folder has something else in it. Choose a new or empty one.'
+		else
+			break
+		fi
+	done
+fi
+
 # Writes .env anew in one step. It holds keys, so only its owner may read it.
 umask 077
 new=$(mktemp .env.XXXXXX)
@@ -156,7 +174,10 @@ put() {
 	printf '%s' "$text" >"$new"
 }
 # Someone who started with Caddy keeps it.
-[ -f .env ] || put COMPOSE_FILE compose.nginx.yaml
+if [ ! -f .env ]; then
+	put COMPOSE_FILE compose.nginx.yaml
+	put CANTUS_DATA_PATH "$data"
+fi
 put CANTUS_S3_ENDPOINT "$endpoint"
 put CANTUS_S3_REGION "$region"
 put CANTUS_S3_BUCKET "$bucket"
@@ -165,10 +186,9 @@ put CANTUS_S3_SECRET_KEY "$secret_key"
 mv "$new" .env
 echo 'Saved in deploy/.env.'
 
-# The database and covers. The container runs as this user.
-data=$(saved CANTUS_DATA_PATH)
-if [[ $data == /* ]] && [ ! -d "$data" ]; then
-	echo "Creating $data for the database and covers."
+# The container runs as this user.
+if [[ $data == /* ]] && { [ ! -d "$data" ] || [ "$(stat -c %u "$data")" != 10001 ]; }; then
+	echo "Preparing $data."
 	as_root mkdir -p "$data"
 	as_root chown 10001:10001 "$data"
 fi
