@@ -27,6 +27,45 @@ pub struct Meaning {
     pub suggestions: Vec<Vec<String>>,
 }
 
+/// A name that may stand for several artists, such as "Ana & Ben feat. Cleo"
+#[derive(Debug, PartialEq)]
+pub struct Joint {
+    pub main: String,
+    /// One for each "feat."; these can be joint names too
+    pub guests: Vec<String>,
+}
+
+impl Joint {
+    /// `None` if it can only be one artist.
+    pub fn new(name: &str) -> Option<Self> {
+        let words: Vec<&str> = name.split_whitespace().collect();
+        let mut sides: Vec<Vec<&str>> = vec![vec![]];
+        let mut brackets = false;
+        for (index, word) in words.iter().enumerate() {
+            let plain = word.trim_start_matches(['(', '[']);
+            let featured = ["feat.", "feat", "ft.", "ft", "featuring"]
+                .iter()
+                .any(|feat| plain.eq_ignore_ascii_case(feat));
+            // "Little Feat" and "Ft. Worth" are names.
+            if featured && index + 1 < words.len() && sides.last().is_some_and(|s| !s.is_empty()) {
+                brackets |= plain != *word;
+                sides.push(vec![]);
+            } else {
+                sides.last_mut()?.push(word);
+            }
+        }
+        let mut sides = sides.into_iter().map(|side| side.join(" "));
+        let main = sides.next()?;
+        let guests: Vec<String> = sides
+            .map(|side| match brackets {
+                true => side.trim_end_matches([')', ']']).to_owned(),
+                false => side,
+            })
+            .collect();
+        (!guests.is_empty() || Names::has_parts(&main)).then_some(Self { main, guests })
+    }
+}
+
 pub struct Names {
     /// Names and aliases as they are matched when saving, with what the artist is called
     exact: HashMap<String, String>,
@@ -44,7 +83,23 @@ impl Names {
         }
     }
 
-    fn known(&self, name: &str) -> Option<&String> {
+    /// Takes only what the artists are called.
+    pub fn called(names: Vec<String>) -> Self {
+        let pairs = names.into_iter().map(|name| (name.to_lowercase(), name));
+        Self::new(pairs.collect())
+    }
+
+    /// Whether a name could be several, going by what stands between them
+    pub fn has_parts(name: &str) -> bool {
+        (2..=MAX_PARTS).contains(&parts(name).len())
+    }
+
+    /// The artists that a name consists of, if all of them are known.
+    pub fn split(&self, name: &str) -> Option<Vec<String>> {
+        self.meaning(name)?.split
+    }
+
+    pub fn known(&self, name: &str) -> Option<&String> {
         let exact = self.exact.get(&name.trim().to_lowercase());
         exact.or_else(|| self.alike.get(&plain(name)))
     }
@@ -196,6 +251,23 @@ mod tests {
         // Known already, too different, too short, or nothing but signs
         for name in ["tristam", " Tristam ", "Tristania", "Moe", "???"] {
             assert_eq!(names.meaning(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn notices_joint_names() {
+        let joint = |name| Joint::new(name).map(|joint| (joint.main, joint.guests));
+        let both = |main: &str, guest: &str| Some((main.into(), vec![guest.into()]));
+        assert_eq!(joint("A & B feat. C, D"), both("A & B", "C, D"));
+        assert_eq!(joint("A (Ft. B)"), both("A", "B"));
+        assert_eq!(joint("Ána [featuring Bén]"), both("Ána", "Bén"));
+        assert_eq!(joint("A x B"), Some(("A x B".into(), vec![])));
+        assert_eq!(
+            joint("A feat. B ft C"),
+            Some(("A".into(), vec!["B".into(), "C".into()]))
+        );
+        for name in ["Little Feat", "Ft. Worth", "Max X", "Conqueror's Blade", ""] {
+            assert_eq!(joint(name), None, "{name}");
         }
     }
 

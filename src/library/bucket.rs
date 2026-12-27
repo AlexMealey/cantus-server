@@ -325,6 +325,9 @@ impl Bucket {
         .fetch_all(db)
         .await?;
         for (id, sha256, format, size) in files {
+            if library.is_playing(&library.audio_path(&sha256, &format)) {
+                continue;
+            }
             let there = self.storage.size(&key(&sha256, "opus")).await?;
             if there != Some(size as u64) {
                 tracing::error!(sha256, "the bucket lost a song, so its original stays here");
@@ -375,6 +378,10 @@ impl Bucket {
             }
             return Ok(());
         }
+        // Someone listens to it. It moves at a later round.
+        if library.is_playing(&path) {
+            return Ok(());
+        }
         // The copy is made from the file here. It wakes this up afterwards.
         let waiting = "SELECT EXISTS (SELECT 1 FROM small_files
             WHERE audio_file_id = ? AND state = 'waiting')";
@@ -416,7 +423,7 @@ impl Bucket {
             .bind(&file.id)
             .fetch_one(&mut *db)
             .await?;
-        if shrinking && waits {
+        if shrinking && waits || library.is_playing(&path) {
             return Ok(());
         }
         if !file.set_moved(&mut *db, true).await? {

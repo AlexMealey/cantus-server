@@ -12,11 +12,12 @@ pub mod tags;
 pub mod token;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Write,
     io,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use anyhow::Context;
@@ -27,6 +28,9 @@ use crate::auth::{DAY, now};
 
 /// Unpublished uploads are kept this long after their last activity.
 const UPLOAD_LIFETIME: i64 = 7 * DAY;
+/// A song stays where it is for its own length and this much longer after a
+/// player asked for it, so that people can pause.
+const PATIENCE: Duration = Duration::from_secs(60 * 60);
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut text, byte| {
@@ -66,6 +70,8 @@ pub struct Library {
     /// Checking a file reads all of it. One at a time suits a hard disk.
     pub processing: Semaphore,
     writing: Mutex<HashSet<String>>,
+    /// Files that someone listens to, and until when they have to stay.
+    playing: Mutex<HashMap<PathBuf, Instant>>,
     /// Where music goes, if there is one.
     pub bucket: Option<bucket::Bucket>,
 }
@@ -90,6 +96,7 @@ impl Library {
             files: Default::default(),
             processing: Semaphore::new(1),
             writing: Default::default(),
+            playing: Default::default(),
             bucket: None,
         })
     }
@@ -135,6 +142,28 @@ impl Library {
         let disk = rustix::fs::statvfs(&self.dir)?;
         let free = disk.f_bavail.saturating_mul(disk.f_frsize);
         Ok(free >= bytes.saturating_add(promised).saturating_add(self.min_free))
+    }
+
+    /// Call when a player asks for a file. Players ask for one part after the
+    /// other, and give up if a different file answers in the middle of a song.
+    pub fn start_playing(&self, path: &Path, duration: Duration) {
+        let now = Instant::now();
+        let mut playing = self.playing.lock().unwrap();
+        playing.retain(|_, until| *until > now);
+        playing.insert(path.to_owned(), now + duration + PATIENCE);
+    }
+
+    /// Whether a file must neither move nor be replaced yet.
+    pub fn is_playing(&self, path: &Path) -> bool {
+        let playing = self.playing.lock().unwrap();
+        playing
+            .get(path)
+            .is_some_and(|until| *until > Instant::now())
+    }
+
+    /// Forgets who listens to what.
+    pub fn stop_playing(&self) {
+        self.playing.lock().unwrap().clear();
     }
 
     /// Reserves an upload for one writer at a time.

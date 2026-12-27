@@ -89,6 +89,10 @@ smaller copies are named after their original, so that older databases find them
 explain how to test with a real one. See
 [deploy/README.md](deploy/README.md#music-in-a-bucket) for setting it up.
 
+While someone listens to a file, it is neither moved nor deleted: players give up
+if a different file answers in the middle of a song. It stays for the song's length
+and an hour after a player last asked for it.
+
 Every edit, merge and deletion can be undone for 30 days. The files it needs
 stay on disk until then, or until someone chooses "Free space" in the history.
 Triggers in the database record how to reverse each change; a table that
@@ -126,6 +130,13 @@ server's IP address.
 A song has main artists and guests ("Tristam feat. Braken"). It is on the page of
 each of them. Albums list only main artists. `POST /artists/match` says which
 names probably mean artists that the library already has.
+
+Joint names such as "Ana & Ben" that are in the library can be taken apart with a
+button above the list of artists (`src/api/artist_fix.rs`, needs `edit_any`). They
+are looked up in the background, one after another, by how MusicBrainz credits up to
+three of their songs. A name that it lists as one artist stays. If it does not know
+the songs, a name is split only if all its artists are in the library. The history
+can undo all of it at once.
 
 A song without an album is stored as a hidden release (`releases.loose`) with a
 cover and year of its own. It is in no list of albums. Combining it into an album

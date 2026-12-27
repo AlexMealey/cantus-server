@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use axum::{
     Json,
@@ -103,9 +103,10 @@ pub async fn audio(
     request: Request,
 ) -> Result<Response, ApiError> {
     authorize(&state, &access).await?;
-    let (sha256, format, moved): (String, String, bool) = sqlx::query_as(
+    let (sha256, format, moved, duration): (String, String, bool, i64) = sqlx::query_as(
         "SELECT sha256, iif(original = 'gone', 'opus', format),
-            iif(original = 'gone', small_files.in_bucket, audio_files.in_bucket)
+            iif(original = 'gone', small_files.in_bucket, audio_files.in_bucket),
+            duration_ms
          FROM audio_files LEFT JOIN small_files ON audio_file_id = id
          WHERE id = ? AND (original <> 'gone' OR state = 'ready')",
     )
@@ -113,7 +114,7 @@ pub async fn audio(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound)?;
-    song(&state, &sha256, &format, moved, request).await
+    song(&state, &sha256, &format, moved, duration, request).await
 }
 
 /// Sends a file, or the address of one that moved to the bucket.
@@ -122,6 +123,7 @@ async fn song(
     sha256: &str,
     format: &str,
     moved: bool,
+    duration_ms: i64,
     request: Request,
 ) -> Result<Response, ApiError> {
     let path = state.library.audio_path(sha256, format);
@@ -134,6 +136,12 @@ async fn song(
         let key = bucket::key(sha256, format);
         let link = bucket.storage.link(&key, now(), cors);
         return Ok(Redirect::temporary(&link).into_response());
+    }
+    // Not for downloads, which get the whole file at once.
+    let player = request.headers().get("sec-fetch-dest");
+    if player.is_some_and(|kind| kind == "audio") {
+        let duration = Duration::from_millis(duration_ms.max(0) as u64);
+        state.library.start_playing(&path, duration);
     }
     serve(path, mime(format), request).await
 }
@@ -159,15 +167,16 @@ pub async fn small(
     request: Request,
 ) -> Result<Response, ApiError> {
     authorize(&state, &access).await?;
-    let (sha256, moved): (String, bool) = sqlx::query_as(
-        "SELECT sha256, small_files.in_bucket FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
+    let (sha256, moved, duration): (String, bool, i64) = sqlx::query_as(
+        "SELECT sha256, small_files.in_bucket, duration_ms
+         FROM small_files JOIN audio_files ON audio_files.id = audio_file_id
          WHERE audio_file_id = ? AND state = 'ready'",
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound)?;
-    song(&state, &sha256, "opus", moved, request).await
+    song(&state, &sha256, "opus", moved, duration, request).await
 }
 
 /// Get a cover image

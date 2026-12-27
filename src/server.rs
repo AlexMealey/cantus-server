@@ -70,6 +70,7 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
         parties: Default::default(),
         tagging: Default::default(),
         lyrics: Default::default(),
+        artists: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
         behind_proxy: config.behind_proxy,
         db: db.clone(),
@@ -185,7 +186,8 @@ pub async fn run(
         }
     });
     let state = app.state.clone();
-    let finding = tokio::spawn(async move { state.find_lyrics().await });
+    let finding =
+        tokio::spawn(async move { tokio::join!(state.find_lyrics(), state.fix_artists()) });
     let state = app.state;
     let cleaning = tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));

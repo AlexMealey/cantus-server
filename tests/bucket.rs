@@ -281,6 +281,38 @@ async fn published_songs_move_and_play_from_the_bucket() {
 }
 
 #[tokio::test]
+async fn songs_stay_while_someone_listens() {
+    let remote = Remote::new().await;
+    let (server, root) = remote.start().await;
+    let (album, _) = server.album(&root).await;
+    let id = album["tracks"][0]["audio"]["id"].as_str().unwrap();
+    let token = server.media_token(&root).await;
+    let address = format!("/api/v1/media/audio/{id}?token={token}");
+    let player = [("sec-fetch-dest", "audio"), ("range", "bytes=0-")];
+    let reply = server.raw("GET", &address, &player, Body::empty()).await;
+    assert_eq!(reply.status(), 206);
+
+    work(&server, async || moved(&server).await == 2).await;
+    let state = &server.state;
+    let bucket = state.library.bucket.as_ref().unwrap();
+    let round = bucket.work(&state.library, &server.db, state.small.available);
+    let _ = tokio::time::timeout(Duration::from_millis(500), round).await;
+    assert_eq!(moved(&server).await, 2);
+    assert_eq!(server.files("music").len(), 1);
+    // The next part comes from the same file.
+    let player = [("sec-fetch-dest", "audio"), ("range", "bytes=100-")];
+    let reply = server.raw("GET", &address, &player, Body::empty()).await;
+    assert_eq!(reply.status(), 206);
+
+    state.library.stop_playing();
+    work(&server, async || {
+        moved(&server).await == 3 && server.files("music").is_empty()
+    })
+    .await;
+    assert_eq!(play(&server, &root, &album, 0).await.0, 307);
+}
+
+#[tokio::test]
 async fn deleted_songs_leave_the_bucket_with_the_trash() {
     let remote = Remote::new().await;
     let (server, root) = remote.start().await;
