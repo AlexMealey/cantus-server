@@ -360,14 +360,17 @@ async fn finish(state: &AppState, id: &str) -> Result<(), ApiError> {
 
     let _files = library.files.lock().await;
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let known: Option<String> =
-        sqlx::query_scalar("SELECT id FROM audio_files WHERE audio_hash = ? OR sha256 = ?")
-            .bind(&info.audio_hash)
-            .bind(&info.sha256)
-            .fetch_optional(&mut *db)
-            .await?;
+    let known: Option<(String, bool)> = sqlx::query_as(
+        "SELECT id, original = 'gone' AND sha256 = ?2 FROM audio_files
+         WHERE audio_hash = ?1 OR sha256 = ?2",
+    )
+    .bind(&info.audio_hash)
+    .bind(&info.sha256)
+    .fetch_optional(&mut *db)
+    .await?;
     let is_new = known.is_none();
-    let audio_file_id = known.unwrap_or_else(|| Uuid::new_v4().to_string());
+    // Publishing can bring back an original of which only the smaller copy is left.
+    let (audio_file_id, restores) = known.unwrap_or_else(|| (Uuid::new_v4().to_string(), false));
     if is_new {
         sqlx::query(
             "INSERT INTO audio_files (id, sha256, audio_hash, format, size, duration_ms, bitrate,
@@ -401,7 +404,7 @@ async fn finish(state: &AppState, id: &str) -> Result<(), ApiError> {
         super::library::store(&path, &target).await?;
     }
     db.commit().await?;
-    if !is_new {
+    if !is_new && !restores {
         let _ = fs::remove_file(&*path).await;
     }
     Ok(())

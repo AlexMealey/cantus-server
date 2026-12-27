@@ -964,6 +964,53 @@
         ]
       }
     },
+    "/api/v1/library/match": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Find out which songs of an album are in the library already",
+        "description": "Compares title, artists and length, and what they sound like if that is known.",
+        "operationId": "matchLibrary",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MaybeKnown"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What is there already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Known"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Too many songs, or needs `upload`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/links/accept": {
       "post": {
         "tags": [
@@ -4768,9 +4815,14 @@
         "type": "object",
         "required": [
           "pairs",
-          "unchecked"
+          "unchecked",
+          "can_shrink"
         ],
         "properties": {
+          "can_shrink": {
+            "type": "boolean",
+            "description": "Whether this server can make smaller copies; see `keep_small` of `mergeSongs`"
+          },
           "pairs": {
             "type": "array",
             "items": {
@@ -5432,6 +5484,80 @@
           }
         }
       },
+      "Known": {
+        "type": "object",
+        "required": [
+          "tracks"
+        ],
+        "properties": {
+          "album": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KnownAlbum",
+                "description": "The same album"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/KnownSong"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "One for each track that was sent, in the same order"
+          }
+        }
+      },
+      "KnownAlbum": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "can_edit"
+        ],
+        "properties": {
+          "can_edit": {
+            "type": "boolean",
+            "description": "Whether you may add songs to it"
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "KnownSong": {
+        "type": "object",
+        "required": [
+          "song",
+          "can_replace",
+          "on_album"
+        ],
+        "properties": {
+          "can_replace": {
+            "type": "boolean",
+            "description": "Whether you may replace its file with a better one"
+          },
+          "on_album": {
+            "type": "boolean",
+            "description": "Whether it is on `album`"
+          },
+          "song": {
+            "$ref": "#/components/schemas/Song"
+          }
+        }
+      },
       "LastBackup": {
         "type": "object",
         "required": [
@@ -5631,6 +5757,73 @@
           }
         }
       },
+      "MaybeKnown": {
+        "type": "object",
+        "required": [
+          "kind",
+          "tracks"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseKind"
+          },
+          "loose": {
+            "type": "boolean",
+            "description": "Whether this is a song without an album"
+          },
+          "title": {
+            "type": "string",
+            "description": "Of the album. Ignored for a song without one."
+          },
+          "tracks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaybeKnownTrack"
+            },
+            "description": "At most 1000"
+          }
+        }
+      },
+      "MaybeKnownTrack": {
+        "type": "object",
+        "required": [
+          "title",
+          "artists"
+        ],
+        "properties": {
+          "artists": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Everyone on it, also guests"
+          },
+          "duration_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Without it, the song is not looked for."
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "See `setFingerprint`. Songs with the same name that sound different are left out."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "MediaToken": {
         "type": "object",
         "required": [
@@ -5672,6 +5865,10 @@
           "from": {
             "type": "string",
             "description": "The song to replace, on every album and playlist"
+          },
+          "keep_small": {
+            "type": "boolean",
+            "description": "Make sure that the kept song has its original and a smaller copy. For a copy\nin high quality and one in low: the song then has both."
           }
         }
       },
@@ -5822,6 +6019,13 @@
                 "type": "boolean",
                 "description": "Also make smaller copies of songs with a `smaller_size`, in the background"
               },
+              "release_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Add the songs to this album of yours instead of making a new one. Songs that\nare on it already stay once. The album keeps its own details."
+              },
               "tracks": {
                 "type": "array",
                 "items": {
@@ -5861,7 +6065,6 @@
       "NewTrack": {
         "type": "object",
         "required": [
-          "upload_id",
           "disc",
           "number",
           "title",
@@ -5883,7 +6086,7 @@
               "string",
               "null"
             ],
-            "description": "See `setFingerprint`"
+            "description": "Of the uploaded file; see `setFingerprint`"
           },
           "guests": {
             "type": "array",
@@ -5902,6 +6105,13 @@
             "type": "integer",
             "format": "int64"
           },
+          "recording_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A song in the library to use, as `matchLibrary` finds it. If there is an\nupload too, that replaces the song's file everywhere, which can be undone."
+          },
           "tags": {
             "type": "array",
             "items": {
@@ -5913,8 +6123,11 @@
             "type": "string"
           },
           "upload_id": {
-            "type": "string",
-            "description": "A finished upload of yours"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A finished upload of yours. Can be left out with `recording_id`."
           }
         }
       },

@@ -20,7 +20,7 @@ use super::{
 use crate::{
     auth::{permissions::Permission, session::CurrentUser},
     error::{ApiError, ErrorBody},
-    library::{fingerprint, history, search},
+    library::{fingerprint, history, search, small},
 };
 
 type Reply<T> = Result<Json<T>, ApiError>;
@@ -346,6 +346,8 @@ pub struct Duplicates {
     pairs: Vec<DuplicatePair>,
     /// Songs nobody's device has listened to yet, at most 500
     unchecked: Vec<Unchecked>,
+    /// Whether this server can make smaller copies; see `keep_small` of `mergeSongs`
+    can_shrink: bool,
 }
 
 /// List songs that sound the same
@@ -394,7 +396,11 @@ pub async fn list_duplicates(
     )
     .fetch_all(&mut *db)
     .await?;
-    Ok(Json(Duplicates { pairs, unchecked }))
+    Ok(Json(Duplicates {
+        pairs,
+        unchecked,
+        can_shrink: state.small.available,
+    }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -471,6 +477,10 @@ pub async fn dismiss_duplicate(
 pub struct MergeSong {
     /// The song to replace, on every album and playlist
     from: String,
+    /// Make sure that the kept song has its original and a smaller copy. For a copy
+    /// in high quality and one in low: the song then has both.
+    #[serde(default)]
+    keep_small: bool,
 }
 
 /// Replace one song with another
@@ -496,9 +506,15 @@ pub async fn merge_songs(
     if keep == input.from {
         return Err(ApiError::invalid("Choose two different songs."));
     }
+    let _files = state.library.files.lock().await;
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let (title, _) = find_song(&mut db, &user, &keep).await?;
     find_song(&mut db, &user, &input.from).await?;
+    if input.keep_small && !small::keep_both(&mut db, &keep, state.small.available).await? {
+        return Err(ApiError::invalid(
+            "This server cannot make a smaller file of this song. Keep one of the two instead.",
+        ));
+    }
     history::begin(&mut db, &user.account.id, "merge_songs", &title).await?;
     for sql in [
         // The other one has a place in the library already.
@@ -525,5 +541,8 @@ pub async fn merge_songs(
     history::finish(&mut db).await?;
     search::index_songs(&mut db, &[keep, input.from]).await?;
     db.commit().await?;
+    if input.keep_small {
+        state.small.wake();
+    }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{
     AppState,
     extract::{Body, Query, RawImage},
+    known::may_replace,
     lookup, lyrics, songs,
     tags::{NewTag, TAGS, Tags, set_tags},
 };
@@ -321,6 +322,9 @@ pub struct NewRelease {
     /// The same for the originals in other formats
     #[serde(default = "yes")]
     keep_lossy: bool,
+    /// Add the songs to this album of yours instead of making a new one. Songs that
+    /// are on it already stay once. The album keeps its own details.
+    release_id: Option<String>,
 }
 
 fn yes() -> bool {
@@ -329,8 +333,11 @@ fn yes() -> bool {
 
 #[derive(Deserialize, ToSchema)]
 pub struct NewTrack {
-    /// A finished upload of yours
-    upload_id: String,
+    /// A finished upload of yours. Can be left out with `recording_id`.
+    upload_id: Option<String>,
+    /// A song in the library to use, as `matchLibrary` finds it. If there is an
+    /// upload too, that replaces the song's file everywhere, which can be undone.
+    recording_id: Option<String>,
     disc: i64,
     number: i64,
     title: String,
@@ -342,7 +349,7 @@ pub struct NewTrack {
     /// Ignored if the song is in the library already, like the lyrics
     #[serde(default)]
     tags: Vec<NewTag>,
-    /// See `setFingerprint`
+    /// Of the uploaded file; see `setFingerprint`
     fingerprint: Option<String>,
 }
 
@@ -439,40 +446,108 @@ pub async fn create_release(
     user.require(Permission::Upload)?;
     let info = &input.info;
     let title = info.check(input.tracks.iter().map(|track| (track.disc, track.number)))?;
-    let mut uploads = HashSet::new();
-    if !input.tracks.iter().all(|t| uploads.insert(&t.upload_id)) {
+    let uploads: Vec<&String> = input.tracks.iter().flat_map(|t| &t.upload_id).collect();
+    if uploads.iter().collect::<HashSet<_>>().len() != uploads.len() {
         return Err(ApiError::invalid("Each upload can only be used once."));
     }
 
     if input.loose && input.tracks.len() != 1 {
         return Err(ApiError::invalid("Add songs without an album one by one."));
     }
+    if input.loose && input.release_id.is_some() {
+        return Err(ApiError::invalid("Choose an album or none, not both."));
+    }
     let title = match input.loose {
         true => text(&input.tracks[0].title, "a title")?,
         false => title,
     };
 
-    let release_id = Uuid::new_v4().to_string();
+    // Originals can come back into place.
+    let _files = state.library.files.lock().await;
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    if input.loose
-        && let Some(known) = release_of_upload(&mut db, &user, &input.tracks[0].upload_id).await?
-    {
+    let mut publishing = Publishing {
+        state: &state,
+        user: &user,
+        title: &title,
+        keep: (input.make_smaller && state.small.available).then_some(small::Keep {
+            lossless: input.keep_lossless,
+            lossy: input.keep_lossy,
+        }),
+        change: None,
+    };
+    let mut single = match input.loose {
+        true => Some(publishing.source(&mut db, &input.tracks[0]).await?),
+        false => None,
+    };
+    let known = match single.as_ref().and_then(|source| source.song.as_ref()) {
+        Some((song, _)) => release_of_song(&mut db, song)
+            .await?
+            .map(|release| (release, song.clone())),
+        None => None,
+    };
+    let mut songs = Vec::new();
+    let mut new = Vec::new();
+    let release_id = if let Some((release, song)) = known {
         // It is in the library already, so there is nothing to add.
-        let details = load_release(&mut db, &known).await?;
-        sqlx::query("DELETE FROM uploads WHERE id = ?")
-            .bind(&input.tracks[0].upload_id)
-            .execute(&mut *db)
-            .await?;
-        db.commit().await?;
-        return Ok(Json(details));
+        songs.push(song);
+        release
+    } else {
+        let release_id = match &input.release_id {
+            Some(id) => extend_release(&mut db, &user, id, info).await?,
+            None => new_release(&mut db, &user, &input, &title).await?,
+        };
+        let find_lyrics = lookup::saved_contact(&state).await?.is_some();
+        for track in &input.tracks {
+            // One after the other, because an album can have the same audio twice.
+            let source = match single.take() {
+                Some(source) => source,
+                None => publishing.source(&mut db, track).await?,
+            };
+            let is_new = source.song.is_none();
+            let adding = input.release_id.is_some();
+            let song = add_track(&mut db, &user, &release_id, track, source, adding).await?;
+            if is_new {
+                let lyrics = track.lyrics.as_deref().unwrap_or_default();
+                if find_lyrics && lyrics.trim().is_empty() {
+                    lyrics::request(&mut db, &song).await?;
+                }
+                new.push(song.clone());
+            }
+            songs.push(song);
+        }
+        search::index_release(&mut db, &release_id).await?;
+        release_id
+    };
+    if let Some(keep) = &publishing.keep {
+        small::request_songs(&mut db, &songs, &new, keep).await?;
     }
-    check_cover(&mut db, info.cover_id.as_deref()).await?;
+    let details = load_release(&mut db, &release_id).await?;
+    db.commit().await?;
+    for id in uploads {
+        // Only there if it could have brought back an original
+        let _ = fs::remove_file(state.library.upload_path(id)).await;
+    }
+    state.small.wake();
+    state.lyrics.wake();
+    state.library.wake_bucket();
+    Ok(Json(details))
+}
+
+async fn new_release(
+    db: &mut SqliteConnection,
+    user: &CurrentUser,
+    input: &NewRelease,
+    title: &str,
+) -> Result<String, ApiError> {
+    let info = &input.info;
+    let id = Uuid::new_v4().to_string();
+    check_cover(db, info.cover_id.as_deref()).await?;
     sqlx::query(
         "INSERT INTO releases (id, title, kind, year, cover_id, added_by, loose)
          VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&release_id)
-    .bind(&title)
+    .bind(&id)
+    .bind(title)
     .bind(info.kind)
     .bind(info.year)
     .bind(&info.cover_id)
@@ -484,53 +559,218 @@ pub async fn create_release(
         true => &input.tracks[0].artists,
         false => &info.artists,
     };
-    for (position, artist) in artist_ids(&mut db, artists).await?.iter().enumerate() {
+    for (position, artist) in artist_ids(db, artists).await?.iter().enumerate() {
         sqlx::query("INSERT INTO release_credits VALUES (?, ?, ?)")
-            .bind(&release_id)
+            .bind(&id)
             .bind(position as i64)
             .bind(artist)
             .execute(&mut *db)
             .await?;
     }
-    let find_lyrics = lookup::saved_contact(&state).await?.is_some();
-    for track in &input.tracks {
-        let added = add_track(&mut db, &user, &release_id, track).await?;
-        if let Some(song) = added.filter(|_| find_lyrics) {
-            lyrics::request(&mut db, &song).await?;
-        }
-    }
-    search::index_release(&mut db, &release_id).await?;
-    if input.make_smaller && state.small.available {
-        let keep = small::Keep {
-            lossless: input.keep_lossless,
-            lossy: input.keep_lossy,
-        };
-        small::request_release(&mut db, &release_id, keep).await?;
-    }
-    let details = load_release(&mut db, &release_id).await?;
-    db.commit().await?;
-    state.small.wake();
-    state.lyrics.wake();
-    state.library.wake_bucket();
-    Ok(Json(details))
+    Ok(id)
 }
 
-/// Where the song of an upload is in the library already, preferably an album
-async fn release_of_upload(
+/// Prepares an album for more songs. Only what it lacks is filled in.
+async fn extend_release(
     db: &mut SqliteConnection,
     user: &CurrentUser,
-    upload_id: &str,
+    id: &str,
+    info: &ReleaseInfo,
+) -> Result<String, ApiError> {
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT added_by FROM releases WHERE id = ? AND NOT loose")
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if !user.may_edit(&owner.ok_or(ApiError::NotFound)?) {
+        return Err(ApiError::Forbidden);
+    }
+    check_cover(db, info.cover_id.as_deref()).await?;
+    sqlx::query(
+        "UPDATE releases SET cover_id = coalesce(cover_id, ?2), year = coalesce(year, ?3)
+         WHERE id = ?1",
+    )
+    .bind(id)
+    .bind(&info.cover_id)
+    .bind(info.year)
+    .execute(db)
+    .await?;
+    Ok(id.to_owned())
+}
+
+/// Where the audio of a track comes from
+struct Source {
+    /// ID and title, if it is in the library already
+    song: Option<(String, String)>,
+    /// The uploaded file. A new song always has one.
+    audio: Option<String>,
+}
+
+struct Publishing<'a> {
+    state: &'a AppState,
+    user: &'a CurrentUser,
+    title: &'a str,
+    /// Set if smaller copies are made
+    keep: Option<small::Keep>,
+    /// All replaced files are one entry in the history.
+    change: Option<i64>,
+}
+
+impl Publishing<'_> {
+    /// Uses up the upload of a track, and finds or updates the song that it is.
+    async fn source(
+        &mut self,
+        db: &mut SqliteConnection,
+        track: &NewTrack,
+    ) -> Result<Source, ApiError> {
+        let title = text(&track.title, "a title for every song")?;
+        let wanted: Option<(String, String, String)> = match &track.recording_id {
+            Some(id) => {
+                let song =
+                    sqlx::query_as("SELECT id, title, added_by FROM recordings WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(&mut *db)
+                        .await?;
+                Some(song.ok_or_else(|| {
+                    ApiError::invalid(format!("\"{title}\" is no longer in the library."))
+                })?)
+            }
+            None => None,
+        };
+        let Some(upload_id) = &track.upload_id else {
+            let (id, name, _) = wanted.ok_or_else(|| {
+                ApiError::invalid(format!("\"{title}\" needs an upload or a song."))
+            })?;
+            return Ok(Source {
+                song: Some((id, name)),
+                audio: None,
+            });
+        };
+        let audio: Option<String> = sqlx::query_scalar(
+            "DELETE FROM uploads WHERE id = ? AND user_id = ? AND state = 'ready' RETURNING audio_file_id",
+        )
+        .bind(upload_id)
+        .bind(&self.user.account.id)
+        .fetch_optional(&mut *db)
+        .await?;
+        let audio = audio.ok_or_else(|| {
+            ApiError::invalid(format!(
+                "\"{title}\" has not finished uploading, or expired."
+            ))
+        })?;
+        // Exactly this audio
+        let same: Option<(String, String, String)> =
+            sqlx::query_as("SELECT id, title, added_by FROM recordings WHERE audio_file_id = ?")
+                .bind(&audio)
+                .fetch_optional(&mut *db)
+                .await?;
+        let stays = match &self.keep {
+            Some(keep) => !keep.drops(db, &audio).await?,
+            None => true,
+        };
+        let song = match (same, wanted) {
+            (Some((id, name, owner)), _) => {
+                if stays && may_replace(self.user, &owner) {
+                    self.restore(db, &audio, upload_id).await?;
+                }
+                Some((id, name))
+            }
+            (None, Some((id, name, owner))) => {
+                if !may_replace(self.user, &owner) {
+                    return Err(ApiError::Forbidden);
+                }
+                // Of a FLAC whose original is not kept, only a smaller copy would be
+                // left. Other files stay as they are, whatever happens to new songs.
+                let stays = match &self.keep {
+                    Some(small::Keep { lossless, .. }) => {
+                        let keep = small::Keep {
+                            lossless: *lossless,
+                            lossy: true,
+                        };
+                        !keep.drops(db, &audio).await?
+                    }
+                    None => true,
+                };
+                if stays {
+                    self.replace(db, &id, &audio).await?;
+                }
+                Some((id, name))
+            }
+            (None, None) => {
+                // Such as one from the trash
+                if stays {
+                    self.restore(db, &audio, upload_id).await?;
+                }
+                None
+            }
+        };
+        Ok(Source {
+            song,
+            audio: Some(audio),
+        })
+    }
+
+    /// Gives a song another file. The old one waits in the trash.
+    async fn replace(
+        &mut self,
+        db: &mut SqliteConnection,
+        song: &str,
+        audio: &str,
+    ) -> Result<(), ApiError> {
+        let user = &self.user.account.id;
+        let change = history::resume(db, self.change, user, "replace_files", self.title).await?;
+        self.change = Some(change);
+        sqlx::query("UPDATE recordings SET audio_file_id = ? WHERE id = ?")
+            .bind(audio)
+            .bind(song)
+            .execute(&mut *db)
+            .await?;
+        history::finish(db).await?;
+        Ok(())
+    }
+
+    /// Brings back an original of which only the smaller copy was kept, if this
+    /// upload is the very same file.
+    async fn restore(
+        &self,
+        db: &mut SqliteConnection,
+        audio: &str,
+        upload_id: &str,
+    ) -> Result<(), ApiError> {
+        let library = &self.state.library;
+        let file: Option<(String, String)> = sqlx::query_as(
+            "SELECT sha256, format FROM audio_files WHERE id = ? AND original = 'gone'",
+        )
+        .bind(audio)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((sha256, format)) = file else {
+            return Ok(());
+        };
+        let upload = library.upload_path(upload_id);
+        if !fs::try_exists(&upload).await.unwrap_or(false) {
+            return Ok(());
+        }
+        store(&upload, &library.audio_path(&sha256, &format)).await?;
+        sqlx::query("UPDATE audio_files SET original = 'keep', in_bucket = 0 WHERE id = ?")
+            .bind(audio)
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Where a song is in the library, preferably an album
+async fn release_of_song(
+    db: &mut SqliteConnection,
+    recording_id: &str,
 ) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(
-        "SELECT releases.id FROM uploads
-         JOIN recordings ON recordings.audio_file_id = uploads.audio_file_id
-         JOIN release_tracks ON recording_id = recordings.id
-         JOIN releases ON releases.id = release_id
-         WHERE uploads.id = ? AND user_id = ? AND state = 'ready'
+        "SELECT releases.id FROM release_tracks JOIN releases ON releases.id = release_id
+         WHERE recording_id = ?
          ORDER BY loose, releases.created_at, releases.id LIMIT 1",
     )
-    .bind(upload_id)
-    .bind(&user.account.id)
+    .bind(recording_id)
     .fetch_optional(db)
     .await
 }
@@ -557,34 +797,19 @@ pub async fn delete_unused_songs(db: &mut SqliteConnection) -> sqlx::Result<()> 
     Ok(())
 }
 
-/// Returns the song's ID if it is new and has no lyrics.
+/// Puts a song on an album, and stores it if it is new. Returns its ID.
 async fn add_track(
     db: &mut SqliteConnection,
     user: &CurrentUser,
     release_id: &str,
     track: &NewTrack,
-) -> Result<Option<String>, ApiError> {
+    source: Source,
+    // The album was there before.
+    adding: bool,
+) -> Result<String, ApiError> {
     let title = text(&track.title, "a title for every song")?;
-    let audio: Option<String> = sqlx::query_scalar(
-        "DELETE FROM uploads WHERE id = ? AND user_id = ? AND state = 'ready' RETURNING audio_file_id",
-    )
-    .bind(&track.upload_id)
-    .bind(&user.account.id)
-    .fetch_optional(&mut *db)
-    .await?;
-    let audio = audio.ok_or_else(|| {
-        ApiError::invalid(format!(
-            "\"{title}\" has not finished uploading, or expired."
-        ))
-    })?;
-
-    let known: Option<(String, String)> =
-        sqlx::query_as("SELECT id, title FROM recordings WHERE audio_file_id = ?")
-            .bind(&audio)
-            .fetch_optional(&mut *db)
-            .await?;
-    let is_new = known.is_none();
-    let (recording_id, different_title) = match known {
+    let is_new = source.song.is_none();
+    let (recording_id, different_title) = match source.song {
         Some((id, existing)) => (id, (existing != title).then_some(&title)),
         None => {
             let id = Uuid::new_v4().to_string();
@@ -593,7 +818,7 @@ async fn add_track(
             )
             .bind(&id)
             .bind(&title)
-            .bind(&audio)
+            .bind(&source.audio)
             .bind(&user.account.id)
             .execute(&mut *db)
             .await?;
@@ -610,9 +835,16 @@ async fn add_track(
             (id, None)
         }
     };
+    // On an album from before, the song may be there and its number may be taken.
+    // Then it goes to the end of its disc.
     sqlx::query(
         "INSERT INTO release_tracks (id, release_id, disc, number, title, recording_id)
-         VALUES (?, ?, ?, ?, ?, ?)",
+         SELECT ?1, ?2, ?3, iif(
+            EXISTS (SELECT 1 FROM release_tracks WHERE release_id = ?2 AND disc = ?3 AND number = ?4),
+            (SELECT max(number) + 1 FROM release_tracks WHERE release_id = ?2 AND disc = ?3),
+            ?4), ?5, ?6
+         WHERE NOT ?7 OR NOT EXISTS
+            (SELECT 1 FROM release_tracks WHERE release_id = ?2 AND recording_id = ?6)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(release_id)
@@ -620,19 +852,19 @@ async fn add_track(
     .bind(track.number)
     .bind(different_title)
     .bind(&recording_id)
+    .bind(adding)
     .execute(&mut *db)
     .await?;
-    if let Some(fingerprint) = &track.fingerprint {
-        songs::save_fingerprint(db, &audio, fingerprint).await?;
-    }
-    if let Some(lyrics) = track.lyrics.as_ref().filter(|_| is_new) {
-        songs::save_lyrics(db, &recording_id, lyrics).await?;
+    if let (Some(fingerprint), Some(audio)) = (&track.fingerprint, &source.audio) {
+        songs::save_fingerprint(db, audio, fingerprint).await?;
     }
     if is_new {
+        if let Some(lyrics) = &track.lyrics {
+            songs::save_lyrics(db, &recording_id, lyrics).await?;
+        }
         set_tags(db, &recording_id, &track.tags).await?;
     }
-    let lyrics = track.lyrics.as_deref().unwrap_or_default();
-    Ok((is_new && lyrics.trim().is_empty()).then_some(recording_id))
+    Ok(recording_id)
 }
 
 pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDetails, ApiError> {

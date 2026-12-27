@@ -60,6 +60,13 @@ Uploads use the [tus](https://tus.io) protocol, so they continue after an
 interruption. Unfinished ones are deleted after 7 days. Deleting an album also
 deletes its songs, unless another album uses them.
 
+Before uploading, clients can ask `POST /library/match` which songs and albums are
+there already (`src/api/known.rs`). `POST /releases` then takes a `recording_id`
+instead of an upload, or both to replace the song's file with a better one, and a
+`release_id` to add to an album. If only the smaller copy of a song was kept,
+uploading the very same file brings its original back. With other tags it does not,
+because files are named after their hash.
+
 Songs can get a smaller copy for streaming (Opus, 160 kbps) in `small/`. Whoever
 uploads an album decides whether it is converted, and which originals stay next
 to the copy: FLAC (`keep_lossless`) and MP3 or M4A (`keep_lossy`). If a client

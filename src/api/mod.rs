@@ -4,6 +4,7 @@ mod browse;
 mod changes;
 mod edit;
 mod extract;
+mod known;
 mod library;
 mod lookup;
 mod lyrics;
@@ -163,6 +164,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(browse::list_loose_songs))
         .routes(routes!(browse::list_artists))
         .routes(routes!(names::match_artists))
+        .routes(routes!(known::match_library))
         .routes(routes!(browse::get_artist, edit::edit_artist))
         .routes(routes!(edit::merge_releases))
         .routes(routes!(edit::merge_artists))

@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use lofty::{config::ParseOptions, file::AudioFile, ogg::OpusFile};
-use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
+use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool, types::Json};
 use tokio::{fs, process::Command, sync::Notify};
 
 use super::{Library, bucket, remove};
@@ -544,23 +544,42 @@ pub struct Keep {
     pub lossy: bool,
 }
 
-/// Puts a new album's songs on the list. `keep` says what happens to the
-/// originals of songs that were not in the library before.
-pub async fn request_release(
+impl Keep {
+    /// Whether an audio file's original would be deleted after converting it.
+    pub async fn drops(
+        &self,
+        db: &mut SqliteConnection,
+        audio_file_id: &str,
+    ) -> sqlx::Result<bool> {
+        let sql = format!(
+            "SELECT NOT iif(format = 'flac', ?2, ?3) AND {CONVERTIBLE} FROM audio_files WHERE id = ?1"
+        );
+        sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(audio_file_id)
+            .bind(self.lossless)
+            .bind(self.lossy)
+            .fetch_one(db)
+            .await
+    }
+}
+
+/// Puts published songs on the list. `keep` says what happens to the originals
+/// of `new` ones; those of songs that were in the library before stay.
+pub async fn request_songs(
     db: &mut SqliteConnection,
-    release_id: &str,
-    keep: Keep,
+    songs: &[String],
+    new: &[String],
+    keep: &Keep,
 ) -> sqlx::Result<()> {
     let sql = format!(
         "INSERT INTO small_files (audio_file_id)
-         SELECT DISTINCT audio_files.id FROM release_tracks
-         JOIN recordings ON recordings.id = recording_id
+         SELECT DISTINCT audio_files.id FROM recordings
          JOIN audio_files ON audio_files.id = recordings.audio_file_id
-         WHERE release_id = ? AND {CONVERTIBLE}
+         WHERE recordings.id IN (SELECT value FROM json_each(?)) AND {CONVERTIBLE}
          ON CONFLICT DO NOTHING"
     );
     sqlx::query(AssertSqlSafe(sql))
-        .bind(release_id)
+        .bind(Json(songs))
         .execute(&mut *db)
         .await?;
     sqlx::query(
@@ -568,15 +587,54 @@ pub async fn request_release(
          WHERE original <> 'gone' AND in_bucket = 0
             AND id IN (SELECT audio_file_id FROM small_files WHERE state = 'waiting')
             AND id IN (SELECT audio_file_id FROM recordings
-                JOIN release_tracks ON recording_id = recordings.id
-                GROUP BY recordings.id HAVING min(release_id) = ?2 AND max(release_id) = ?2)",
+                WHERE id IN (SELECT value FROM json_each(?2)))",
     )
     .bind(keep.lossless)
-    .bind(release_id)
+    .bind(Json(new))
     .bind(keep.lossy)
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Makes sure that a song has its original and a smaller copy, now or soon.
+/// Returns false if that is not possible. Call with `Library::files` locked, so
+/// that the original is not being deleted meanwhile.
+pub async fn keep_both(
+    db: &mut SqliteConnection,
+    recording_id: &str,
+    available: bool,
+) -> sqlx::Result<bool> {
+    let sql = format!(
+        "SELECT audio_files.id, coalesce(state = 'ready', 0), {CONVERTIBLE}
+         FROM recordings JOIN audio_files ON audio_files.id = recordings.audio_file_id
+         LEFT JOIN small_files ON small_files.audio_file_id = audio_files.id
+         WHERE recordings.id = ? AND original <> 'gone'"
+    );
+    let file: Option<(String, bool, bool)> = sqlx::query_as(AssertSqlSafe(sql))
+        .bind(recording_id)
+        .fetch_optional(&mut *db)
+        .await?;
+    let Some((file, ready, convertible)) = file else {
+        return Ok(false);
+    };
+    if !ready {
+        if !(available && convertible) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO small_files (audio_file_id) VALUES (?)
+             ON CONFLICT DO UPDATE SET state = 'waiting', error = NULL WHERE state = 'failed'",
+        )
+        .bind(&file)
+        .execute(&mut *db)
+        .await?;
+    }
+    sqlx::query("UPDATE audio_files SET original = 'keep' WHERE id = ? AND original = 'drop'")
+        .bind(&file)
+        .execute(db)
+        .await?;
+    Ok(true)
 }
 
 /// Puts all large songs without a copy on the list, also those that failed.
