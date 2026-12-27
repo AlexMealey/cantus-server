@@ -71,9 +71,9 @@ impl Config {
         Ok(Self {
             listen: get("CANTUS_LISTEN")
                 .as_deref()
-                .unwrap_or("127.0.0.1:9090")
+                .unwrap_or("127.0.0.1:9097")
                 .parse()
-                .context("CANTUS_LISTEN must be an IP address and port, such as 0.0.0.0:9090")?,
+                .context("CANTUS_LISTEN must be an IP address and port, such as 0.0.0.0:9097")?,
             data_dir: get("CANTUS_DATA_DIR")
                 .unwrap_or_else(|| "data".into())
                 .into(),
@@ -194,7 +194,7 @@ mod tests {
             &[("CANTUS_LISTEN", ""), ("CANTUS_WEB_DIR", " ")][..],
         ] {
             let config = config(vars).unwrap();
-            assert_eq!(config.listen, "127.0.0.1:9090".parse().unwrap());
+            assert_eq!(config.listen, "127.0.0.1:9097".parse().unwrap());
             assert_eq!(config.web_dir, None);
             assert!(config.cors_origins.is_empty());
         }
@@ -259,7 +259,7 @@ mod tests {
                 "{origin}"
             );
         }
-        assert!(config(&[("CANTUS_LISTEN", "9090")]).is_err());
+        assert!(config(&[("CANTUS_LISTEN", "9097")]).is_err());
         assert!(config(&[("CANTUS_BEHIND_PROXY", "yes")]).is_err());
     }
 }

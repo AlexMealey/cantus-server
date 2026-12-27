@@ -11,7 +11,7 @@ ffmpeg with libopus, and `nice` and `ionice`; without them they are not offered.
 Their tests are skipped too, unless `CANTUS_TEST_FFMPEG` has the path of one.
 
 ```sh
-cargo run                    # http://127.0.0.1:9090/api/v1/health
+cargo run                    # http://127.0.0.1:9097/api/v1/health
 cargo test
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -25,7 +25,7 @@ It includes the version from `Cargo.toml`, so update it after a version change.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CANTUS_LISTEN` | `127.0.0.1:9090` (image: `0.0.0.0:9090`) | IP address and port |
+| `CANTUS_LISTEN` | `127.0.0.1:9097` (image: `0.0.0.0:9097`) | IP address and port |
 | `CANTUS_DATA_DIR` | `data` (image: `/data`) | Database, music, covers and unfinished uploads |
 | `CANTUS_CORS_ORIGINS` | none | Comma-separated origins of the web app |
 | `CANTUS_BEHIND_PROXY` | `false` (compose: `true`) | Trust the proxy's `X-Forwarded-For`. Only set it if clients cannot reach the server directly |
@@ -169,7 +169,7 @@ for ten minutes after a pause. See `src/api/party/friends.rs`.
 
 ## Deployment
 
-One container holds the server and the web app. It listens on **port 9090**, only
+One container holds the server and the web app. It listens on **port 9097**, only
 on the machine itself, and nginx in front of it adds HTTPS. This is the short
 version for a VPS that already runs nginx 1.25.1 or newer, Docker, Certbot and
 git. [deploy/README.md](deploy/README.md) explains every step, setting up the
@@ -202,21 +202,20 @@ cantus-server/deploy/setup.sh
 
 The script asks where to keep the music: at Backblaze B2 (just press Enter), in
 another bucket with an S3-compatible interface, or on this machine. For
-Backblaze it needs four things:
+Backblaze it needs the two parts of the application key, and finds the bucket and
+endpoint by itself:
 
-| Question | Where to find it |
+| Question | What to enter |
 |---|---|
-| Bucket name | Your bucket's page |
-| Endpoint | Your bucket's page, such as `s3.eu-central-003.backblazeb2.com` |
-| keyID | Shown with the new application key |
-| applicationKey | The same. It stays hidden while you paste it |
+| keyID | The long number, not the name of the key |
+| applicationKey | Only shown once, right after creating the key. It stays hidden while you paste it |
 
-It checks that the bucket accepts the key. Then it asks for the folder of the
-database and covers: `/srv/cantus`, unless you enter another one. That folder is
-outside of the container, so it survives updates. The script saves everything in
-`deploy/.env`, builds the image, starts the container and shows the setup token.
-Run it again to change the storage. It uses `sudo` to create that folder if you are not root,
-and you need to be allowed to use Docker.
+It checks the key. Then it asks for the folder of the database and covers:
+`/srv/cantus`, unless you enter another one. That folder is outside of the
+container, so it survives updates. The script saves everything in `deploy/.env`,
+builds the image, starts the container and shows the setup token. Run it again to
+change the storage. It uses `sudo` to create that folder if you are not root, and
+you need to be allowed to use Docker.
 
 If the repositories are private, GitHub asks for a username and a
 [token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/creating-a-personal-access-token)
@@ -239,10 +238,20 @@ Point a subdomain at the VPS, and use it instead of `YOUR.DOMAIN`. As root, in t
 folder with both repositories:
 
 ```sh
-sed 's/music.example/YOUR.DOMAIN/' cantus-server/deploy/nginx.conf > /etc/nginx/sites-available/cantus
-ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
+sed 's/music.example/YOUR.DOMAIN/' cantus-server/deploy/nginx.conf > /etc/nginx/conf.d/cantus.conf
 nginx -t && systemctl reload nginx
 certbot --nginx --redirect -d YOUR.DOMAIN
+```
+
+**On Rocky Linux** and its relatives, do this first. SELinux keeps nginx from
+reaching Cantus otherwise, and Certbot comes from EPEL:
+
+```sh
+dnf install -y nginx epel-release && dnf install -y certbot python3-certbot-nginx
+systemctl enable --now nginx
+setsebool -P httpd_can_network_connect 1
+firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload
+systemctl enable --now certbot-renew.timer
 ```
 
 Then open `https://YOUR.DOMAIN` and create your account with the setup token.
@@ -250,17 +259,18 @@ Not earlier: without HTTPS, passwords travel unprotected.
 
 ### Using another port
 
-If something else uses port 9090 on the VPS, change it in two places:
+If something else uses port 9097, the script asks for another port. Use that
+one in the nginx file too. To change it later:
 
 | Where | Default | Example for port 9000 |
 |---|---|---|
-| `cantus-server/deploy/.env` | `#CANTUS_PORT=9090` | `CANTUS_PORT=9000` |
-| `/etc/nginx/sites-available/cantus` | `proxy_pass http://127.0.0.1:9090;` | `proxy_pass http://127.0.0.1:9000;` |
+| `cantus-server/deploy/.env` | `#CANTUS_PORT=9097` | `CANTUS_PORT=9000` |
+| `/etc/nginx/conf.d/cantus.conf` | `proxy_pass http://127.0.0.1:9097;` | `proxy_pass http://127.0.0.1:9000;` |
 
 Then run `docker compose up -d --no-build` in `cantus-server/deploy` and
 `systemctl reload nginx`. Leave `CANTUS_LISTEN` alone: that is the port inside the
 container. Do not open this port in the firewall. Only 80 and 443 have to be
-reachable. Without Docker, the server also listens on `127.0.0.1:9090`, which
+reachable. Without Docker, the server also listens on `127.0.0.1:9097`, which
 `CANTUS_LISTEN` changes.
 
 ### Updating

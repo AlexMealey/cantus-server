@@ -247,12 +247,11 @@ For the monthly update, add `--pull --no-cache` to the first command.
 
 **Step 4:** in `.env`, remove the `#` before `COMPOSE_FILE=compose.nginx.yaml`.
 All `docker compose` commands in this guide then use that file. If something else
-uses port 9090, choose another one with `CANTUS_PORT`, and change it in the nginx
+uses port 9097, choose another one with `CANTUS_PORT`, and change it in the nginx
 file too. After starting Cantus, set up nginx:
 
 ```sh
-sed 's/music.example/YOUR.DOMAIN/' /opt/cantus/nginx.conf > /etc/nginx/sites-available/cantus
-ln -s /etc/nginx/sites-available/cantus /etc/nginx/sites-enabled/
+sed 's/music.example/YOUR.DOMAIN/' /opt/cantus/nginx.conf > /etc/nginx/conf.d/cantus.conf
 nginx -t && systemctl reload nginx
 certbot --nginx --redirect -d YOUR.DOMAIN
 ```
@@ -264,7 +263,7 @@ create your account before it is done: until then, passwords travel unprotected.
 changing `.env`, because both need ports 80 and 443. The data stays.
 
 If nginx runs in a container too, it cannot use `127.0.0.1`. Put both containers
-in one Docker network and use `http://server:9090` in the nginx file.
+in one Docker network and use `http://server:9097` in the nginx file.
 
 ## Web app on another host
 

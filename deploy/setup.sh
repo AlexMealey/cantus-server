@@ -51,24 +51,87 @@ ask_secret() {
 	printf -v "$1" '%s' "${answer:-$3}"
 }
 
-# Asks the bucket for a list of files. The key goes through a pipe, because
-# everyone on this machine can see a program's arguments.
+# Runs curl with the key, which goes through a pipe because everyone on this machine
+# can see a program's arguments. The reply is in $reply, and its status in $status.
+with_key() {
+	reply=$(printf 'user = "%s:%s"\n' "$access_key" "$secret_key" |
+		curl --config - --silent --max-time 20 --write-out '\n%{http_code}' "$@") || true
+	status=${reply##*$'\n'}
+	reply=${reply%$'\n'*}
+}
+
+# Asks Backblaze what the key is for, and finds the endpoint and bucket that way.
+check_backblaze() {
+	local flat allowed
+	with_key https://api.backblazeb2.com/b2api/v4/b2_authorize_account
+	case "$status" in
+		200) ;;
+		401)
+			echo 'Backblaze does not know this pair of keyID and applicationKey.'
+			echo 'The keyID is a long number, not the name of the key. The applicationKey is only shown'
+			echo 'once, right after creating it. If you did not copy it then, create a new key.'
+			return 1
+			;;
+		000 | '') echo 'Cannot reach api.backblazeb2.com.'; return 1 ;;
+		*) echo "Backblaze answered with error $status: $reply"; return 1 ;;
+	esac
+	if [[ $access_key =~ ^[0-9a-f]{12}$ ]]; then
+		echo 'This is the master key, which does not work here. Create an application key for the bucket.'
+		return 1
+	fi
+	flat=$(printf '%s' "$reply" | tr -d ' \t\r\n')
+	if [[ ! $flat =~ \"s3ApiUrl\":\"(https://s3\.([a-z0-9-]+)\.backblazeb2\.com)\" ]]; then
+		echo 'Backblaze did not say which endpoint to use.'
+		return 1
+	fi
+	endpoint=${BASH_REMATCH[1]}
+	region=${BASH_REMATCH[2]}
+	for allowed in listFiles readFiles writeFiles deleteFiles; do
+		if [[ $flat != *"\"$allowed\""* ]]; then
+			echo "The key lacks the permission $allowed. Create one with read and write access."
+			return 1
+		fi
+	done
+	allowed=''
+	if [[ $flat =~ \"buckets\":\[([^]]*)\] ]]; then
+		allowed=$(printf '%s' "${BASH_REMATCH[1]}" | grep -o '"name":"[^"]*"' | cut -d '"' -f 4) || true
+	fi
+	if [ -n "$allowed" ] && [ "$(printf '%s\n' "$allowed" | wc -l)" = 1 ]; then
+		bucket=$allowed
+	else
+		ask bucket 'Bucket name' "$bucket"
+		if [ -n "$allowed" ] && [[ $'\n'$allowed$'\n' != *$'\n'"$bucket"$'\n'* ]]; then
+			echo "The key is not for this bucket, but for: ${allowed//$'\n'/, }"
+			return 1
+		fi
+	fi
+	echo "Backblaze accepts the key. Bucket: $bucket, endpoint: $endpoint"
+}
+
+# Asks another provider's bucket for a list of files.
 check_bucket() {
-	local status
-	status=$(printf 'user = "%s:%s"\n' "$access_key" "$secret_key" | curl --config - --silent --max-time 20 \
-		--output /dev/null --write-out '%{http_code}' --aws-sigv4 "aws:amz:$region:s3" \
-		"$endpoint/$bucket?list-type=2&max-keys=1") || true
+	local version
+	version=$(curl --version | sed -n '1s/^curl \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')
+	# Older ones do not sign the request correctly.
+	if [ "$((${version% *} * 1000 + ${version#* }))" -lt 7088 ]; then
+		echo 'curl is too old here to try the key. If songs do not move, look at the log of the server.'
+		return 0
+	fi
+	# The hash of nothing, which is what this request sends
+	with_key --aws-sigv4 "aws:amz:$region:s3" "$endpoint/$bucket?list-type=2&max-keys=1" \
+		--header 'x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 	case "$status" in
 		200) echo 'The bucket answers.'; return 0 ;;
 		000 | '') echo "Cannot reach $endpoint. Check the endpoint." ;;
-		403 | 401) echo 'The bucket refuses this key. Check the key, its secret, and that it may use this bucket.' ;;
+		401 | 403) echo 'The bucket refuses this key.' ;;
 		404) echo 'There is no such bucket at this endpoint.' ;;
 		*) echo "The bucket answered with error $status." ;;
 	esac
+	if [[ $reply =~ \<Message\>([^\<]*) ]]; then echo "It says: ${BASH_REMATCH[1]}"; fi
 	return 1
 }
 
-storage='' sure='' again='' # Set by `ask`
+storage='' sure='' again='' status='' reply=''
 endpoint=$(saved CANTUS_S3_ENDPOINT)
 region=$(saved CANTUS_S3_REGION)
 bucket=$(saved CANTUS_S3_BUCKET)
@@ -95,41 +158,35 @@ if [ "$storage" = 3 ]; then
 	fi
 	endpoint='' region='' bucket='' access_key='' secret_key=''
 else
+	command -v curl >/dev/null || fail 'Install curl first.'
 	while :; do
-		ask bucket 'Bucket name' "$bucket"
 		if [ "$storage" = 1 ]; then
-			case "$endpoint" in *.backblazeb2.com) ;; *) endpoint='' ;; esac
-			ask endpoint 'Endpoint, from the page of the bucket (such as s3.eu-central-003.backblazeb2.com)' "${endpoint#https://}"
-		else
-			ask endpoint 'Endpoint' "$endpoint"
-		fi
-		case "$endpoint" in http://* | https://*) ;; *) endpoint=https://$endpoint ;; esac
-		endpoint=${endpoint%/}
-		if [ "$storage" = 1 ]; then
-			if [[ ! $endpoint =~ ^https://s3\.([a-z0-9-]+)\.backblazeb2\.com$ ]]; then
-				echo 'An endpoint of Backblaze looks like s3.eu-central-003.backblazeb2.com.'
-				endpoint=''
-				continue
-			fi
-			region=${BASH_REMATCH[1]}
 			ask access_key 'keyID' "$access_key"
 			ask_secret secret_key 'applicationKey (stays hidden)' "$secret_key"
 		else
+			ask bucket 'Bucket name' "$bucket"
+			ask endpoint 'Endpoint' "$endpoint"
+			case "$endpoint" in http://* | https://*) ;; *) endpoint=https://$endpoint ;; esac
+			endpoint=${endpoint%/}
 			ask region 'Region (for Cloudflare R2: auto)' "$region"
 			ask access_key 'Access key' "$access_key"
 			ask_secret secret_key 'Secret key (stays hidden)' "$secret_key"
 		fi
-		if [ -z "$bucket" ] || [ -z "$region" ] || [ -z "$access_key" ] || [ -z "$secret_key" ]; then
-			echo 'All of these are needed.'
-			continue
-		fi
 		if [[ "$endpoint$region$bucket$access_key$secret_key" =~ [[:space:]\'\"\\] ]]; then
 			echo 'None of these can contain spaces, quotes or backslashes. Was something else copied too?'
-			continue
+		elif [ -z "$access_key" ] || [ -z "$secret_key" ]; then
+			echo 'Both parts of the key are needed.'
+		elif [ "$storage" = 1 ]; then
+			check_backblaze && [ -n "$bucket" ] && break
+		elif [ -z "$bucket" ] || [ -z "$region" ]; then
+			echo 'The bucket name and region are needed.'
+		elif check_bucket; then
+			break
+		else
+			ask again 'Enter them again (yes/no)' yes
+			[ "$again" = yes ] || break
 		fi
-		check_bucket && break
-		ask again 'Enter them again (yes/no)' yes
-		[ "$again" = yes ] || break
+		echo
 	done
 fi
 
@@ -148,6 +205,22 @@ if [ ! -f .env ]; then
 		else
 			break
 		fi
+	done
+fi
+
+# Whether something answers at a port of this machine
+in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+
+port=$(saved CANTUS_PORT)
+port=${port:-9097}
+old_port=$port
+# With Caddy, the port is not used on this machine. If Cantus runs, it uses it itself.
+if { [ ! -f .env ] || [[ $(saved COMPOSE_FILE) == *nginx* ]]; } &&
+	[ -z "$(docker compose ps --quiet --status running 2>/dev/null)" ]; then
+	while in_use "$port"; do
+		echo "Something else uses port $port."
+		ask port 'Port for Cantus' 9191
+		[[ $port =~ ^[1-9][0-9]{1,4}$ ]] && [ "$port" -le 65535 ] || { echo 'That is not a port.'; port=9097; }
 	done
 fi
 
@@ -178,6 +251,7 @@ if [ ! -f .env ]; then
 	put COMPOSE_FILE compose.nginx.yaml
 	put CANTUS_DATA_PATH "$data"
 fi
+[ "$port" = "$old_port" ] || put CANTUS_PORT "$port"
 put CANTUS_S3_ENDPOINT "$endpoint"
 put CANTUS_S3_REGION "$region"
 put CANTUS_S3_BUCKET "$bucket"
@@ -203,10 +277,9 @@ if [ "$(saved COMPOSE_FILE)" != compose.nginx.yaml ]; then
 	echo "Cantus runs at https://$(saved CANTUS_DOMAIN)."
 	exit
 fi
-port=$(saved CANTUS_PORT)
-port=${port:-9090}
 echo "Cantus runs on 127.0.0.1:$port, for this machine only."
 echo 'If nginx is not in front of it yet, that is next: see README.md.'
+[ "$port" = 9097 ] || echo "Use $port instead of 9097 there."
 # The log still has the token after someone used it.
 about=$(curl --silent --max-time 5 "http://127.0.0.1:$port/api/v1/server") || true
 if [[ $about == *'"setup_required":false'* ]]; then

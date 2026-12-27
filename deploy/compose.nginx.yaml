@@ -23,9 +23,10 @@ services:
       CANTUS_S3_ACCESS_KEY: ${CANTUS_S3_ACCESS_KEY:-}
       CANTUS_S3_SECRET_KEY: ${CANTUS_S3_SECRET_KEY:-}
     ports:
-      - "127.0.0.1:${CANTUS_PORT:-9090}:9090"
+      - "127.0.0.1:${CANTUS_PORT:-9097}:9097"
     volumes:
-      - ${CANTUS_DATA_PATH:-data}:/data
+      # `z` lets the container in where Docker uses SELinux.
+      - ${CANTUS_DATA_PATH:-data}:/data:z
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
