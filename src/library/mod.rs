@@ -4,6 +4,7 @@ pub mod audio;
 pub mod bucket;
 pub mod fingerprint;
 pub mod history;
+pub mod names;
 pub mod related;
 pub mod search;
 pub mod small;

@@ -64,11 +64,12 @@ pub async fn build(config: &Config) -> anyhow::Result<App> {
         },
         library: Arc::new(library),
         small: Arc::new(Smaller::new(&config.ffmpeg).await),
-        lookup: Arc::new(Lookup::new(&config.services)?),
+        lookup: Arc::new(Lookup::new(&config.services, &config.data_dir).await?),
         backups: Arc::new(Backups::new(&config.data_dir)),
         limiter: Default::default(),
         parties: Default::default(),
         tagging: Default::default(),
+        lyrics: Default::default(),
         setup_token: setup_token.as_deref().map(Into::into),
         behind_proxy: config.behind_proxy,
         db: db.clone(),
@@ -183,6 +184,8 @@ pub async fn run(
             );
         }
     });
+    let state = app.state.clone();
+    let finding = tokio::spawn(async move { state.find_lyrics().await });
     let state = app.state;
     let cleaning = tokio::spawn(async move {
         let mut hourly = tokio::time::interval(Duration::from_secs(60 * 60));
@@ -214,6 +217,8 @@ pub async fn run(
         () = deadline => tracing::warn!("closing connections that did not finish in time"),
     }
     cleaning.abort();
+    finding.abort();
+    let _ = finding.await;
     // Starts the current song again next time.
     shrinking.abort();
     moving.abort();

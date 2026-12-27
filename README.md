@@ -103,11 +103,37 @@ someone with the `merge` permission to decide about.
 The server can ask MusicBrainz for album details, the Cover Art Archive for
 covers and LRCLIB for lyrics. These services want to know whom to contact about
 an app's requests, so lookups stay off until an administrator enters an email or
-web address in the settings. The services receive that address, the server's IP
-address, and the titles and artists that people look up. Replies are cached for
-a day, and MusicBrainz gets at most one request per second.
+web address in the settings. From then on, the titles, artists and lengths of
+**all music that anyone adds** are sent to them, with that address and the
+server's IP address.
 
-Tags are looked up at MusicBrainz too. An administrator can also enter a
+- **Limits:** half of what the services allow. LRCLIB gets at most 44 requests a
+  minute and MusicBrainz one every two seconds. If a service asks for a pause,
+  everyone waits.
+- **Stored replies:** `lookup.db` in the data directory keeps the parts of replies
+  that Cantus uses for 30 days, and "nothing found" for 7. It is not part of the
+  backups and can be deleted while the server is stopped.
+- **Details and covers:** while someone adds music, the app asks for a matching
+  album or song. It fills in only what the files lack, if title, artist and
+  lengths fit. Everything else is a suggestion. Covers from there are 500 pixels wide.
+- **Lyrics:** new songs without lyrics are looked up in the background, one after
+  another. Only lyrics for the same title, artist and length are used, and existing
+  ones are never replaced. An administrator can start this for the whole library in
+  the settings, and undo it as a whole.
+
+## Artists and songs without an album
+
+A song has main artists and guests ("Tristam feat. Braken"). It is on the page of
+each of them. Albums list only main artists. `POST /artists/match` says which
+names probably mean artists that the library already has.
+
+A song without an album is stored as a hidden release (`releases.loose`) with a
+cover and year of its own. It is in no list of albums. Combining it into an album
+moves it there.
+
+## Tags
+
+Tags are looked up at MusicBrainz. An administrator can also enter a
 [Last.fm API key](https://www.last.fm/api/account/create), which adds suggested
 tags and similar artists. The key is never sent back to browsers. Last.fm's
 replies stay in memory for a day; only tags that a person accepts are stored.

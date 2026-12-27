@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{
     AppState,
     extract::{Body, Query, RawImage},
-    songs,
+    lookup, lyrics, songs,
     tags::{NewTag, TAGS, Tags, set_tags},
 };
 use crate::{
@@ -48,7 +48,22 @@ pub struct AudioInfo {
 pub struct ArtistRef {
     id: String,
     name: String,
+    /// Whether a song only features this artist. Never set for albums.
+    #[serde(default)]
+    guest: bool,
 }
+
+/// The artists of `recordings.id`, main ones first.
+macro_rules! song_artists {
+    () => {
+        "(SELECT json_group_array(json_object('id', id, 'name', name,
+            'guest', json(iif(guest, 'true', 'false')))) FROM
+            (SELECT artists.id, artists.name, guest FROM recording_credits
+             JOIN artists ON artists.id = artist_id
+             WHERE recording_id = recordings.id ORDER BY guest, position))"
+    };
+}
+pub(super) use song_artists;
 
 pub type Artists = SqlJson<Vec<ArtistRef>>;
 
@@ -58,7 +73,7 @@ pub struct Existing {
     title: String,
     #[schema(value_type = Vec<ArtistRef>)]
     artists: Artists,
-    /// Titles of the albums it is on
+    /// Titles of the albums it is on, if any
     #[schema(value_type = Vec<String>)]
     releases: SqlJson<Vec<String>>,
 }
@@ -79,6 +94,8 @@ pub struct Release {
     title: String,
     kind: ReleaseKind,
     year: Option<i64>,
+    /// Whether it only holds a song without an album. Lists leave these out.
+    loose: bool,
     #[schema(value_type = Vec<ArtistRef>)]
     artists: Artists,
     /// Use at `/media/images/{id}`
@@ -159,18 +176,16 @@ pub async fn find_existing(
     db: &mut SqliteConnection,
     audio_file_id: &str,
 ) -> sqlx::Result<Option<Existing>> {
-    sqlx::query_as(
-        "SELECT recordings.id AS recording_id, title,
-            (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
-                (SELECT artists.id, artists.name FROM recording_credits
-                 JOIN artists ON artists.id = artist_id
-                 WHERE recording_id = recordings.id ORDER BY position)) AS artists,
+    sqlx::query_as(concat!(
+        "SELECT recordings.id AS recording_id, title, ",
+        song_artists!(),
+        " AS artists,
             (SELECT json_group_array(title) FROM
                 (SELECT DISTINCT releases.title FROM release_tracks
                  JOIN releases ON releases.id = release_id
-                 WHERE recording_id = recordings.id ORDER BY releases.title)) AS releases
-         FROM recordings WHERE audio_file_id = ?",
-    )
+                 WHERE recording_id = recordings.id AND NOT loose ORDER BY releases.title)) AS releases
+         FROM recordings WHERE audio_file_id = ?"
+    ))
     .bind(audio_file_id)
     .fetch_optional(db)
     .await
@@ -237,7 +252,7 @@ pub struct NewImage {
     id: String,
 }
 
-fn image_format(bytes: &Bytes) -> Option<&'static str> {
+pub fn image_format(bytes: &Bytes) -> Option<&'static str> {
     match bytes.get(..12)? {
         [0xff, 0xd8, 0xff, ..] => Some("jpeg"),
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some("png"),
@@ -257,12 +272,19 @@ pub struct ReleaseInfo {
     pub cover_id: Option<String>,
 }
 
+pub fn check_year(year: Option<i64>) -> Result<(), ApiError> {
+    match year {
+        Some(year) if !(1000..=9999).contains(&year) => {
+            Err(ApiError::invalid("Enter the year with four digits."))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl ReleaseInfo {
     /// Checks everything but the database, and returns the tidied title.
     pub fn check(&self, places: impl Iterator<Item = (i64, i64)>) -> Result<String, ApiError> {
-        if self.year.is_some_and(|year| !(1000..=9999).contains(&year)) {
-            return Err(ApiError::invalid("Enter the year with four digits."));
-        }
+        check_year(self.year)?;
         let mut seen = HashSet::new();
         for (disc, number) in places {
             if !(1..=999).contains(&disc) || !(1..=9999).contains(&number) {
@@ -286,6 +308,9 @@ pub struct NewRelease {
     #[serde(flatten)]
     info: ReleaseInfo,
     tracks: Vec<NewTrack>,
+    /// For one song without an album. Its title and artists count, not those of the album.
+    #[serde(default)]
+    loose: bool,
     /// Also make smaller copies of songs with a `smaller_size`, in the background
     #[serde(default)]
     make_smaller: bool,
@@ -310,6 +335,9 @@ pub struct NewTrack {
     number: i64,
     title: String,
     artists: Vec<String>,
+    /// Artists that the song only features
+    #[serde(default)]
+    guests: Vec<String>,
     lyrics: Option<String>,
     /// Ignored if the song is in the library already, like the lyrics
     #[serde(default)]
@@ -330,13 +358,36 @@ pub fn text(value: &str, what: &str) -> Result<String, ApiError> {
     }
 }
 
+/// Enough to name everyone on a compilation
+const MAX_ARTISTS: usize = 200;
+
+/// The artists of a song, each with whether they are only a guest.
+pub async fn song_credits(
+    db: &mut SqliteConnection,
+    artists: &[String],
+    guests: &[String],
+) -> Result<Vec<(String, bool)>, ApiError> {
+    let main = artist_ids(db, artists).await?;
+    let guests = match guests {
+        [] => vec![],
+        guests => artist_ids(db, guests).await?,
+    };
+    let guests: Vec<_> = guests.into_iter().filter(|id| !main.contains(id)).collect();
+    let main = main.into_iter().map(|id| (id, false));
+    Ok(main
+        .chain(guests.into_iter().map(|id| (id, true)))
+        .collect())
+}
+
 /// Finds or creates artists, dropping repeated names.
 pub async fn artist_ids(
     db: &mut SqliteConnection,
     names: &[String],
 ) -> Result<Vec<String>, ApiError> {
-    if names.is_empty() || names.len() > 50 {
-        return Err(ApiError::invalid("Enter 1 to 50 artists."));
+    if names.is_empty() || names.len() > MAX_ARTISTS {
+        return Err(ApiError::invalid(format!(
+            "Enter 1 to {MAX_ARTISTS} artists."
+        )));
     }
     let mut ids = Vec::new();
     for name in names {
@@ -393,11 +444,32 @@ pub async fn create_release(
         return Err(ApiError::invalid("Each upload can only be used once."));
     }
 
+    if input.loose && input.tracks.len() != 1 {
+        return Err(ApiError::invalid("Add songs without an album one by one."));
+    }
+    let title = match input.loose {
+        true => text(&input.tracks[0].title, "a title")?,
+        false => title,
+    };
+
     let release_id = Uuid::new_v4().to_string();
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if input.loose
+        && let Some(known) = release_of_upload(&mut db, &user, &input.tracks[0].upload_id).await?
+    {
+        // It is in the library already, so there is nothing to add.
+        let details = load_release(&mut db, &known).await?;
+        sqlx::query("DELETE FROM uploads WHERE id = ?")
+            .bind(&input.tracks[0].upload_id)
+            .execute(&mut *db)
+            .await?;
+        db.commit().await?;
+        return Ok(Json(details));
+    }
     check_cover(&mut db, info.cover_id.as_deref()).await?;
     sqlx::query(
-        "INSERT INTO releases (id, title, kind, year, cover_id, added_by) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO releases (id, title, kind, year, cover_id, added_by, loose)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&release_id)
     .bind(&title)
@@ -405,9 +477,14 @@ pub async fn create_release(
     .bind(info.year)
     .bind(&info.cover_id)
     .bind(&user.account.id)
+    .bind(input.loose)
     .execute(&mut *db)
     .await?;
-    for (position, artist) in artist_ids(&mut db, &info.artists).await?.iter().enumerate() {
+    let artists = match input.loose {
+        true => &input.tracks[0].artists,
+        false => &info.artists,
+    };
+    for (position, artist) in artist_ids(&mut db, artists).await?.iter().enumerate() {
         sqlx::query("INSERT INTO release_credits VALUES (?, ?, ?)")
             .bind(&release_id)
             .bind(position as i64)
@@ -415,8 +492,12 @@ pub async fn create_release(
             .execute(&mut *db)
             .await?;
     }
+    let find_lyrics = lookup::saved_contact(&state).await?.is_some();
     for track in &input.tracks {
-        add_track(&mut db, &user, &release_id, track).await?;
+        let added = add_track(&mut db, &user, &release_id, track).await?;
+        if let Some(song) = added.filter(|_| find_lyrics) {
+            lyrics::request(&mut db, &song).await?;
+        }
     }
     search::index_release(&mut db, &release_id).await?;
     if input.make_smaller && state.small.available {
@@ -429,8 +510,29 @@ pub async fn create_release(
     let details = load_release(&mut db, &release_id).await?;
     db.commit().await?;
     state.small.wake();
+    state.lyrics.wake();
     state.library.wake_bucket();
     Ok(Json(details))
+}
+
+/// Where the song of an upload is in the library already, preferably an album
+async fn release_of_upload(
+    db: &mut SqliteConnection,
+    user: &CurrentUser,
+    upload_id: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT releases.id FROM uploads
+         JOIN recordings ON recordings.audio_file_id = uploads.audio_file_id
+         JOIN release_tracks ON recording_id = recordings.id
+         JOIN releases ON releases.id = release_id
+         WHERE uploads.id = ? AND user_id = ? AND state = 'ready'
+         ORDER BY loose, releases.created_at, releases.id LIMIT 1",
+    )
+    .bind(upload_id)
+    .bind(&user.account.id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn check_cover(db: &mut SqliteConnection, id: Option<&str>) -> Result<(), ApiError> {
@@ -455,12 +557,13 @@ pub async fn delete_unused_songs(db: &mut SqliteConnection) -> sqlx::Result<()> 
     Ok(())
 }
 
+/// Returns the song's ID if it is new and has no lyrics.
 async fn add_track(
     db: &mut SqliteConnection,
     user: &CurrentUser,
     release_id: &str,
     track: &NewTrack,
-) -> Result<(), ApiError> {
+) -> Result<Option<String>, ApiError> {
     let title = text(&track.title, "a title for every song")?;
     let audio: Option<String> = sqlx::query_scalar(
         "DELETE FROM uploads WHERE id = ? AND user_id = ? AND state = 'ready' RETURNING audio_file_id",
@@ -494,11 +597,13 @@ async fn add_track(
             .bind(&user.account.id)
             .execute(&mut *db)
             .await?;
-            for (position, artist) in artist_ids(db, &track.artists).await?.iter().enumerate() {
-                sqlx::query("INSERT INTO recording_credits VALUES (?, ?, ?)")
+            let credits = song_credits(db, &track.artists, &track.guests).await?;
+            for (position, (artist, guest)) in credits.iter().enumerate() {
+                sqlx::query("INSERT INTO recording_credits VALUES (?, ?, ?, ?)")
                     .bind(&id)
                     .bind(position as i64)
                     .bind(artist)
+                    .bind(guest)
                     .execute(&mut *db)
                     .await?;
             }
@@ -526,7 +631,8 @@ async fn add_track(
     if is_new {
         set_tags(db, &recording_id, &track.tags).await?;
     }
-    Ok(())
+    let lyrics = track.lyrics.as_deref().unwrap_or_default();
+    Ok((is_new && lyrics.trim().is_empty()).then_some(recording_id))
 }
 
 pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<ReleaseDetails, ApiError> {
@@ -538,10 +644,7 @@ pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<Release
     let tracks = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT release_tracks.id, recording_id, disc, number,
             coalesce(release_tracks.title, recordings.title) AS title, added_by,
-            (SELECT json_group_array(json_object('id', id, 'name', name)) FROM
-                (SELECT artists.id, artists.name FROM recording_credits
-                 JOIN artists ON artists.id = artist_id
-                 WHERE recording_id = recordings.id ORDER BY position)) AS artists,
+            {} AS artists,
             json_object('id', playable_files.id, 'format', format, 'size', size,
                 'duration_ms', duration_ms, 'bitrate', bitrate, 'sample_rate', sample_rate,
                 'channels', channels, 'bit_depth', bit_depth, 'small_size', small_size) AS audio,
@@ -550,6 +653,7 @@ pub async fn load_release(db: &mut SqliteConnection, id: &str) -> Result<Release
          JOIN recordings ON recordings.id = recording_id
          JOIN playable_files ON playable_files.id = audio_file_id
          WHERE release_id = ? ORDER BY disc, number",
+        song_artists!()
     )))
     .bind(id)
     .fetch_all(&mut *db)
@@ -582,13 +686,13 @@ pub async fn list_releases(
     Query(paging): Query<Paging>,
 ) -> Result<Json<ReleasePage>, ApiError> {
     let (limit, offset) = paging.values();
-    let sql = format!("{RELEASE} ORDER BY created_at DESC, id LIMIT ? OFFSET ?");
+    let sql = format!("{RELEASE} WHERE NOT loose ORDER BY created_at DESC, id LIMIT ? OFFSET ?");
     let items = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.db)
         .await?;
-    let total = sqlx::query_scalar("SELECT count(*) FROM releases")
+    let total = sqlx::query_scalar("SELECT count(*) FROM releases WHERE NOT loose")
         .fetch_one(&state.db)
         .await?;
     Ok(Json(ReleasePage { items, total }))
@@ -632,12 +736,12 @@ pub async fn delete_release(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let mut db = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let release: Option<(String, String)> =
-        sqlx::query_as("SELECT title, added_by FROM releases WHERE id = ?")
+    let release: Option<(String, String, bool)> =
+        sqlx::query_as("SELECT title, added_by, loose FROM releases WHERE id = ?")
             .bind(&id)
             .fetch_optional(&mut *db)
             .await?;
-    let (title, owner) = release.ok_or(ApiError::NotFound)?;
+    let (title, owner, loose) = release.ok_or(ApiError::NotFound)?;
     if owner != user.account.id || user.require(Permission::Upload).is_err() {
         user.require(Permission::DeleteAny)?;
     }
@@ -646,7 +750,8 @@ pub async fn delete_release(
             .bind(&id)
             .fetch_all(&mut *db)
             .await?;
-    history::begin(&mut db, &user.account.id, "delete_album", &title).await?;
+    let kind = if loose { "delete_song" } else { "delete_album" };
+    history::begin(&mut db, &user.account.id, kind, &title).await?;
     sqlx::query("DELETE FROM releases WHERE id = ?")
         .bind(&id)
         .execute(&mut *db)

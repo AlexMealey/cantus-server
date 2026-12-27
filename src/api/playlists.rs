@@ -89,7 +89,7 @@ const PLAYLIST: &str = "SELECT playlists.*,
             (SELECT position,
                 (SELECT cover_id FROM release_tracks JOIN releases ON releases.id = release_id
                  WHERE release_tracks.recording_id = playlist_songs.recording_id
-                 ORDER BY kind = 'compilation', releases.created_at, releases.id LIMIT 1) AS cover
+                 ORDER BY loose, kind = 'compilation', releases.created_at, releases.id LIMIT 1) AS cover
              FROM playlist_songs WHERE playlist_id = playlists.id)
          WHERE cover IS NOT NULL GROUP BY cover ORDER BY min(position) LIMIT 4)) AS cover_ids
     FROM playlists

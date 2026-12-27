@@ -14,7 +14,7 @@ use super::{
     browse::{SONG, Song},
     edit::set_credits,
     extract::Body,
-    library::text,
+    library::{check_cover, check_year, text},
     tags::{NewTag, TAGS, Tags, set_tags},
 };
 use crate::{
@@ -61,15 +61,19 @@ pub struct SongDetails {
     song: Song,
     #[schema(value_type = Vec<super::tags::Tag>)]
     tags: Tags,
+    /// Of the album it is shown with
+    year: Option<i64>,
 }
 
 async fn load_song(db: &mut SqliteConnection, id: &str) -> Result<SongDetails, ApiError> {
     let sql = AssertSqlSafe(format!("{SONG} WHERE recordings.id = ?"));
     let song = sqlx::query_as(sql).bind(id).fetch_optional(&mut *db);
-    let song = song.await?.ok_or(ApiError::NotFound)?;
+    let song: Song = song.await?.ok_or(ApiError::NotFound)?;
     let sql = AssertSqlSafe(format!("SELECT {TAGS} FROM recordings WHERE id = ?"));
-    let tags = sqlx::query_scalar(sql).bind(id).fetch_one(db).await?;
-    Ok(SongDetails { song, tags })
+    let tags = sqlx::query_scalar(sql).bind(id).fetch_one(&mut *db).await?;
+    let year = sqlx::query_scalar("SELECT year FROM releases WHERE id = ?");
+    let year = year.bind(&song.album.id).fetch_one(&mut *db).await?;
+    Ok(SongDetails { song, tags, year })
 }
 
 /// Get a song
@@ -98,8 +102,20 @@ pub struct EditSong {
     title: String,
     /// Names in order; matching artists are reused
     artists: Vec<String>,
+    /// Artists that the song only features
+    #[serde(default)]
+    guests: Vec<String>,
+    /// For a song without an album; ignored for others. Stays as it is if left out.
+    own: Option<OwnDetails>,
     /// Stay as they are if left out
     tags: Option<Vec<NewTag>>,
+}
+
+/// What belongs to an album otherwise
+#[derive(Deserialize, ToSchema)]
+pub struct OwnDetails {
+    cover_id: Option<String>,
+    year: Option<i64>,
 }
 
 /// Change a song
@@ -133,7 +149,36 @@ pub async fn edit_song(
         .bind(&title)
         .execute(&mut *db)
         .await?;
-    set_credits(&mut db, "recording", &id, &input.artists).await?;
+    let (artists, guests) = (&input.artists, &input.guests);
+    set_credits(&mut db, "recording", &id, artists, guests).await?;
+    let loose: Vec<String> = sqlx::query_scalar(
+        "SELECT releases.id FROM releases JOIN release_tracks ON release_id = releases.id
+         WHERE loose AND recording_id = ?",
+    )
+    .bind(&id)
+    .fetch_all(&mut *db)
+    .await?;
+    for release in &loose {
+        sqlx::query("UPDATE releases SET title = ?2 WHERE id = ?1 AND title <> ?2")
+            .bind(release)
+            .bind(&title)
+            .execute(&mut *db)
+            .await?;
+        set_credits(&mut db, "release", release, artists, &[]).await?;
+        if let Some(own) = &input.own {
+            check_year(own.year)?;
+            check_cover(&mut db, own.cover_id.as_deref()).await?;
+            sqlx::query(
+                "UPDATE releases SET cover_id = ?2, year = ?3
+                 WHERE id = ?1 AND (cover_id, year) IS NOT (?2, ?3)",
+            )
+            .bind(release)
+            .bind(&own.cover_id)
+            .bind(own.year)
+            .execute(&mut *db)
+            .await?;
+        }
+    }
     if let Some(tags) = &input.tags {
         set_tags(&mut db, &id, tags).await?;
     }
@@ -456,6 +501,9 @@ pub async fn merge_songs(
     find_song(&mut db, &user, &input.from).await?;
     history::begin(&mut db, &user.account.id, "merge_songs", &title).await?;
     for sql in [
+        // The other one has a place in the library already.
+        "DELETE FROM releases WHERE loose AND id IN
+            (SELECT release_id FROM release_tracks WHERE recording_id = ?2) AND ?1 <> ?2",
         "UPDATE release_tracks SET recording_id = ?1, title = nullif(
             coalesce(title, (SELECT title FROM recordings WHERE id = ?2)),
             (SELECT title FROM recordings WHERE id = ?1)) WHERE recording_id = ?2",

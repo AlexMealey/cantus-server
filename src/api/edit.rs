@@ -15,7 +15,7 @@ use super::{
     AppState,
     extract::Body,
     library::{
-        ReleaseDetails, ReleaseInfo, artist_ids, check_cover, delete_unused_songs, load_release,
+        ReleaseDetails, ReleaseInfo, check_cover, delete_unused_songs, load_release, song_credits,
         text,
     },
     tags::{NewTag, set_tags},
@@ -42,6 +42,9 @@ pub struct EditTrack {
     number: i64,
     title: String,
     artists: Vec<String>,
+    /// Artists that the song only features
+    #[serde(default)]
+    guests: Vec<String>,
     /// Stay as they are if left out
     tags: Option<Vec<NewTag>>,
 }
@@ -64,33 +67,32 @@ pub async fn set_credits(
     owner: &'static str,
     id: &str,
     artists: &[String],
+    guests: &[String],
 ) -> Result<bool, ApiError> {
     let (select, delete, insert) = match owner {
         "release" => (
-            "SELECT artist_id FROM release_credits WHERE release_id = ? ORDER BY position",
+            "SELECT artist_id, 0 FROM release_credits WHERE release_id = ? ORDER BY position",
             "DELETE FROM release_credits WHERE release_id = ?",
-            "INSERT INTO release_credits VALUES (?, ?, ?)",
+            "INSERT INTO release_credits SELECT ?, ?, ? WHERE NOT ?",
         ),
         _ => (
-            "SELECT artist_id FROM recording_credits WHERE recording_id = ? ORDER BY position",
+            "SELECT artist_id, guest FROM recording_credits WHERE recording_id = ? ORDER BY guest, position",
             "DELETE FROM recording_credits WHERE recording_id = ?",
-            "INSERT INTO recording_credits VALUES (?, ?, ?)",
+            "INSERT INTO recording_credits VALUES (?, ?, ?, ?)",
         ),
     };
-    let wanted = artist_ids(db, artists).await?;
-    let old: Vec<String> = sqlx::query_scalar(select)
-        .bind(id)
-        .fetch_all(&mut *db)
-        .await?;
+    let wanted = song_credits(db, artists, guests).await?;
+    let old: Vec<(String, bool)> = sqlx::query_as(select).bind(id).fetch_all(&mut *db).await?;
     if old == wanted {
         return Ok(false);
     }
     sqlx::query(delete).bind(id).execute(&mut *db).await?;
-    for (position, artist) in wanted.iter().enumerate() {
+    for (position, (artist, guest)) in wanted.iter().enumerate() {
         sqlx::query(insert)
             .bind(id)
             .bind(position as i64)
             .bind(artist)
+            .bind(guest)
             .execute(&mut *db)
             .await?;
     }
@@ -100,7 +102,7 @@ pub async fn set_credits(
 /// Change an album and its songs
 ///
 /// Titles belong to this album if a song is also on others; artists always
-/// belong to the song itself.
+/// belong to the song itself. A song without an album becomes an album this way.
 #[utoipa::path(
     put, path = "/releases/{id}", operation_id = "editRelease", tag = "library",
     security(("bearer" = [])),
@@ -145,8 +147,8 @@ pub async fn edit_release(
 
     history::begin(&mut db, &user.account.id, "edit_album", &old_title).await?;
     sqlx::query(
-        "UPDATE releases SET title = ?2, kind = ?3, year = ?4, cover_id = ?5
-         WHERE id = ?1 AND (title, kind, year, cover_id) IS NOT (?2, ?3, ?4, ?5)",
+        "UPDATE releases SET title = ?2, kind = ?3, year = ?4, cover_id = ?5, loose = 0
+         WHERE id = ?1 AND (title, kind, year, cover_id, loose) IS NOT (?2, ?3, ?4, ?5, 0)",
     )
     .bind(&id)
     .bind(&title)
@@ -155,7 +157,7 @@ pub async fn edit_release(
     .bind(&info.cover_id)
     .execute(&mut *db)
     .await?;
-    set_credits(&mut db, "release", &id, &info.artists).await?;
+    set_credits(&mut db, "release", &id, &info.artists, &[]).await?;
 
     let mut moves = Vec::new();
     for track in &input.tracks {
@@ -178,7 +180,8 @@ pub async fn edit_release(
                 .execute(&mut *db)
                 .await?;
         }
-        let changed = set_credits(&mut db, "recording", &before.recording_id, &track.artists);
+        let song = &before.recording_id;
+        let changed = set_credits(&mut db, "recording", song, &track.artists, &track.guests);
         let mut changed = changed.await?;
         if let Some(tags) = &track.tags {
             changed |= set_tags(&mut db, &before.recording_id, tags).await?;
@@ -284,6 +287,12 @@ pub async fn merge_releases(
         for sql in [
             "DELETE FROM release_tracks WHERE release_id = ?2 AND recording_id IN
                 (SELECT recording_id FROM release_tracks WHERE release_id = ?1)",
+            // An independent song goes after the last one, not onto a disc of its own.
+            "UPDATE release_tracks SET (disc, number) =
+                (SELECT disc, number + 1 FROM release_tracks WHERE release_id = ?1
+                 ORDER BY disc DESC, number DESC LIMIT 1)
+             WHERE release_id = ?2 AND EXISTS (SELECT 1 FROM releases WHERE id = ?2 AND loose)
+                AND EXISTS (SELECT 1 FROM release_tracks WHERE release_id = ?1)",
             "UPDATE release_tracks SET release_id = ?1, disc = disc + iif(
                 EXISTS (SELECT 1 FROM release_tracks AS theirs JOIN release_tracks AS ours
                     ON ours.disc = theirs.disc AND ours.number = theirs.number
@@ -293,6 +302,7 @@ pub async fn merge_releases(
             "UPDATE releases SET cover_id = coalesce(cover_id,
                 (SELECT cover_id FROM releases WHERE id = ?2)) WHERE id = ?1",
             "DELETE FROM releases WHERE id = ?2 AND id <> ?1",
+            "UPDATE releases SET loose = 0 WHERE id = ?1 AND loose",
         ] {
             sqlx::query(sql)
                 .bind(&id)
@@ -410,6 +420,9 @@ pub async fn merge_artists(
     for from in &input.from {
         let (_, key) = find_artist(&mut db, from).await?;
         for sql in [
+            // Who is a main artist under one name is no guest under the other.
+            "UPDATE recording_credits SET guest = 0 WHERE artist_id = ?1 AND guest AND recording_id IN
+                (SELECT recording_id FROM recording_credits WHERE artist_id = ?2 AND NOT guest)",
             "DELETE FROM recording_credits WHERE artist_id = ?2 AND recording_id IN
                 (SELECT recording_id FROM recording_credits WHERE artist_id = ?1)",
             "UPDATE recording_credits SET artist_id = ?1 WHERE artist_id = ?2",

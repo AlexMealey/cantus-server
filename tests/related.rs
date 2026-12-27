@@ -28,7 +28,7 @@ async fn fill(server: &Server, user: &Device, songs: &[(&str, &str, &[&str])]) {
         .await;
         run(
             &mut db,
-            "INSERT INTO recording_credits VALUES (?, 0, ?)",
+            "INSERT INTO recording_credits (recording_id, position, artist_id) VALUES (?, 0, ?)",
             &[song, artist],
         )
         .await;

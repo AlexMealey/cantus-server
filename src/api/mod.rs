@@ -5,7 +5,9 @@ mod edit;
 mod extract;
 mod library;
 mod lookup;
+mod lyrics;
 mod media;
+mod names;
 mod party;
 mod playlists;
 mod related;
@@ -37,6 +39,7 @@ pub struct AppState {
     pub limiter: Arc<Limiter>,
     pub parties: Arc<Parties>,
     pub tagging: Arc<tagging::Tagging>,
+    pub lyrics: Arc<lyrics::Finder>,
     /// Lets the first administrator be created. `None` once accounts exist.
     pub setup_token: Option<Arc<str>>,
     /// Whether to believe the proxy's `X-Forwarded-For` header.
@@ -66,9 +69,17 @@ impl AppState {
         self.clean_up().await;
     }
 
+    /// Finds lyrics for songs on the list, for as long as the server runs.
+    pub async fn find_lyrics(&self) {
+        lyrics::work(self).await;
+    }
+
     pub async fn clean_up(&self) {
         if let Err(error) = self.library.clean_up(&self.db).await {
             tracing::error!(%error, "clean-up failed");
+        }
+        if let Err(error) = self.lookup.clean_up().await {
+            tracing::warn!(%error, "cannot remove old lookups");
         }
     }
 }
@@ -142,7 +153,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(browse::search))
         .routes(routes!(related::find_related))
+        .routes(routes!(browse::list_loose_songs))
         .routes(routes!(browse::list_artists))
+        .routes(routes!(names::match_artists))
         .routes(routes!(browse::get_artist, edit::edit_artist))
         .routes(routes!(edit::merge_releases))
         .routes(routes!(edit::merge_artists))
@@ -159,8 +172,16 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(lookup::get_settings, lookup::set_settings))
         .routes(routes!(lookup::find_releases))
         .routes(routes!(lookup::get_found_release))
-        .routes(routes!(lookup::find_cover))
+        .routes(routes!(lookup::match_release))
+        .routes(routes!(lookup::match_song))
+        .routes(routes!(lookup::preview_cover, lookup::find_cover))
         .routes(routes!(lookup::find_lyrics))
+        .routes(routes!(lookup::find_exact_lyrics))
+        .routes(routes!(
+            lyrics::get_search,
+            lyrics::start_search,
+            lyrics::stop_search
+        ))
         .routes(routes!(lookup::find_tags))
         .routes(routes!(lookup::get_lastfm, lookup::set_lastfm))
         .routes(routes!(tags::list_tags))
