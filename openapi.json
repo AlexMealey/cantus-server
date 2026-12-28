@@ -3864,6 +3864,100 @@
         ]
       }
     },
+    "/api/v1/tags/match": {
+      "post": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Find songs whose tags would change",
+        "description": "Without anything to remove or add, it finds all songs with these tags.",
+        "operationId": "matchTags",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagMatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nothing has changed yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMatches"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "No tags to look for",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tags/replace": {
+      "post": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Change tags of many songs at once",
+        "description": "Their other tags stay. All of it can be undone at once.",
+        "operationId": "replaceTags",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceTags"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed. Songs that no longer exist are left out.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replaced"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Not all songs are yours, or one would get too many tags. Nothing has changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/api/v1/tags/{id}": {
       "get": {
         "tags": [
@@ -3894,6 +3988,148 @@
           },
           "404": {
             "description": "No song has such a tag",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Take a tag off every song",
+        "operationId": "deleteTag",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No song has it any more; can be undone"
+          },
+          "4XX": {
+            "description": "No such tag, or needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Change a tag's name or kind everywhere",
+        "operationId": "editTag",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewTag"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed; can be undone. It can have another ID now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagCount"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Name in use, no such tag, or needs `edit_any`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/api/v1/tags/{id}/merge": {
+      "post": {
+        "tags": [
+          "tags"
+        ],
+        "summary": "Combine other tags into this one",
+        "description": "Every song that has one of them gets this one instead.",
+        "operationId": "mergeTags",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The tag to keep",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Merge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Combined; can be undone"
+          },
+          "4XX": {
+            "description": "No such tag, or needs `edit_any`",
             "content": {
               "application/json": {
                 "schema": {
@@ -7365,6 +7601,47 @@
           }
         }
       },
+      "ReplaceTags": {
+        "type": "object",
+        "required": [
+          "recording_ids"
+        ],
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NewTag"
+            },
+            "description": "Tags for all of the songs. One that is also in `remove` stays."
+          },
+          "recording_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IDs of tags to take off the songs that have them"
+          }
+        }
+      },
+      "Replaced": {
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "properties": {
+          "changed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Songs that are different now"
+          }
+        }
+      },
       "Role": {
         "type": "string",
         "enum": [
@@ -7783,6 +8060,77 @@
           "other"
         ]
       },
+      "TagMatch": {
+        "type": "object",
+        "required": [
+          "with"
+        ],
+        "properties": {
+          "add": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of tags that would be added"
+          },
+          "remove": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IDs of tags that would be removed"
+          },
+          "with": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IDs of tags that a song needs all of, at least one"
+          },
+          "without": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IDs of tags that it must not have"
+          }
+        }
+      },
+      "TagMatches": {
+        "type": "object",
+        "required": [
+          "songs",
+          "total",
+          "locked",
+          "others"
+        ],
+        "properties": {
+          "locked": {
+            "type": "integer",
+            "description": "Would change too, but only others may edit them",
+            "minimum": 0
+          },
+          "others": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagCount"
+            },
+            "description": "The most common other tags of the songs with these tags, whether or not they would change"
+          },
+          "songs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaggedSong"
+            },
+            "description": "Those that would change and that this person may edit, by album. At most 2000."
+          },
+          "total": {
+            "type": "integer",
+            "description": "How many there are",
+            "minimum": 0
+          }
+        }
+      },
       "TagSearch": {
         "type": "object",
         "required": [
@@ -7817,6 +8165,27 @@
             "minimum": 0
           }
         }
+      },
+      "TaggedSong": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Song"
+          },
+          {
+            "type": "object",
+            "required": [
+              "tags"
+            ],
+            "properties": {
+              "tags": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Tag"
+                }
+              }
+            }
+          }
+        ]
       },
       "Track": {
         "type": "object",

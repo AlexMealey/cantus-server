@@ -232,11 +232,11 @@ pub async fn edit_release(
 #[derive(Deserialize, ToSchema)]
 pub struct Merge {
     /// IDs of the ones that disappear
-    from: Vec<String>,
+    pub(super) from: Vec<String>,
 }
 
 impl Merge {
-    fn check(&self, keep: &str) -> Result<(), ApiError> {
+    pub(super) fn check(&self, keep: &str) -> Result<(), ApiError> {
         let different: HashSet<_> = self.from.iter().collect();
         if self.from.is_empty()
             || different.len() != self.from.len()

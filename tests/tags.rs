@@ -273,3 +273,223 @@ async fn tags_are_suggested_and_added_to_the_whole_library() {
         204
     );
 }
+
+async fn post(server: &Server, device: &Device, path: &str, body: Value) -> Value {
+    let (status, reply) = server.call("POST", path, &device.access, body).await;
+    assert!(status < 300, "{path}: {reply}");
+    reply
+}
+
+/// Finds the ID of a tag in use.
+async fn id(server: &Server, device: &Device, name: &str) -> String {
+    let all = server.get(device, "/tags").await;
+    let mut all = all.as_array().unwrap().iter();
+    let tag = all.find(|tag| tag["name"] == name).expect(name);
+    tag["id"].as_str().unwrap().into()
+}
+
+fn titles(matches: &Value) -> Vec<&str> {
+    let songs = matches["songs"].as_array().unwrap().iter();
+    songs.map(|song| song["title"].as_str().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn tags_of_many_songs_change_at_once() {
+    let (server, root) = Server::new().await;
+    let ben = server.join(&root, "ben", "contributor").await;
+    let eve = server.join(&root, "eve", "contributor").await;
+    let (album, songs) = server.album(&ben).await;
+    let path = format!("/releases/{}", album["release"]["id"].as_str().unwrap());
+    let tags = [
+        json!([{"name": "ambient"}, {"name": "pop"}, {"name": "drone"}]),
+        json!([{"name": "ambient"}, {"name": "live"}]),
+        json!([{"name": "ambient"}, {"name": "pop"}, {"name": "live"}]),
+    ];
+    let edited = put(&server, &ben, &path, form(&album, &tags)).await;
+    let all: Vec<_> = edited["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["title"].as_str().unwrap().to_owned())
+        .collect();
+    let ambient = id(&server, &ben, "ambient").await;
+    let pop = id(&server, &ben, "pop").await;
+    let live = id(&server, &ben, "live").await;
+
+    // All with the tag, in the order of the album, and what else they have
+    let search = json!({"with": [ambient]});
+    let found = post(&server, &ben, "/tags/match", search).await;
+    assert_eq!(titles(&found), all);
+    assert_eq!(names(&found["others"]), ["live", "pop", "drone"]);
+    assert_eq!(found["others"][1]["song_count"], 2);
+    assert_eq!(
+        names(&found["songs"][0]["tags"]),
+        ["ambient", "drone", "pop"]
+    );
+    // Only those that would change
+    let search = json!({"with": [ambient], "remove": [pop]});
+    let found = post(&server, &ben, "/tags/match", search.clone()).await;
+    assert_eq!(titles(&found), [&*all[0], &*all[2]]);
+    assert_eq!((&found["total"], &found["locked"]), (&json!(2), &json!(0)));
+    let without = json!({"with": [ambient, pop, pop], "without": [live], "remove": [pop]});
+    let found = post(&server, &ben, "/tags/match", without).await;
+    assert_eq!(titles(&found), [&*all[0]]);
+    let add = json!({"with": [ambient], "add": ["LIVE"]});
+    let found = post(&server, &ben, "/tags/match", add).await;
+    assert_eq!(titles(&found), [&*all[0]]);
+    let both = json!({"with": [ambient], "remove": [live], "add": ["live"]});
+    let found = post(&server, &ben, "/tags/match", both).await;
+    assert_eq!(titles(&found), [&*all[0]], "it would stay on the others");
+    let new = json!({"with": [ambient], "add": ["unheard"]});
+    let found = post(&server, &ben, "/tags/match", new).await;
+    assert_eq!(found["total"], 3);
+    server
+        .fails(
+            "POST",
+            "/tags/match",
+            &ben.access,
+            json!({"with": []}),
+            "invalid_request",
+        )
+        .await;
+
+    // Other people's songs are counted, but stay as they are.
+    let found = post(&server, &eve, "/tags/match", search).await;
+    assert_eq!((&found["total"], &found["locked"]), (&json!(0), &json!(2)));
+    assert_eq!(found["songs"], json!([]));
+    let change =
+        json!({"recording_ids": songs, "remove": [pop], "add": [{"name": "Calm", "kind": "mood"}]});
+    server
+        .fails(
+            "POST",
+            "/tags/replace",
+            &eve.access,
+            change.clone(),
+            "forbidden",
+        )
+        .await;
+
+    let mut with_unknown = change.clone();
+    let ids = with_unknown["recording_ids"].as_array_mut().unwrap();
+    ids.push(json!("gone"));
+    let reply = post(&server, &ben, "/tags/replace", with_unknown).await;
+    assert_eq!(reply["changed"], 3);
+    let tracks = server.get(&ben, &path).await["tracks"].clone();
+    assert_eq!(names(&tracks[0]["tags"]), ["Calm", "ambient", "drone"]);
+    assert_eq!(names(&tracks[1]["tags"]), ["Calm", "ambient", "live"]);
+    assert_eq!(server.get(&ben, "/search?q=pop").await["songs"], json!([]));
+    let calm = server.get(&ben, "/search?q=calm").await;
+    assert_eq!(calm["songs"].as_array().unwrap().len(), 3);
+    let last = server.get(&ben, "/changes").await[0].clone();
+    assert_eq!(last["kind"], "change_tags");
+    assert_eq!(last["summary"], "pop → Calm");
+    let reply = post(&server, &ben, "/tags/replace", change).await;
+    assert_eq!(reply["changed"], 0);
+    assert_eq!(server.get(&ben, "/changes").await[0], last, "nothing new");
+    undo(&server, &ben).await;
+    assert_eq!(server.get(&ben, &path).await["tracks"], edited["tracks"]);
+    assert_eq!(
+        names(&server.get(&ben, "/search?q=pop").await["tags"]),
+        ["pop"]
+    );
+
+    // One song that gets too many stops everything.
+    let many: Vec<_> = (0..28).map(|n| json!({"name": format!("t{n}")})).collect();
+    let change = json!({"recording_ids": songs, "add": many});
+    server
+        .fails(
+            "POST",
+            "/tags/replace",
+            &ben.access,
+            change,
+            "invalid_request",
+        )
+        .await;
+    assert_eq!(server.get(&ben, &path).await["tracks"], edited["tracks"]);
+}
+
+#[tokio::test]
+async fn whole_tags_are_renamed_combined_and_deleted() {
+    let (server, root) = Server::new().await;
+    let ben = server.join(&root, "ben", "contributor").await;
+    let (album, _) = server.album(&ben).await;
+    let path = format!("/releases/{}", album["release"]["id"].as_str().unwrap());
+    let tags = [
+        json!([{"name": "electronica"}, {"name": "electronic"}]),
+        json!([{"name": "electronica"}]),
+        json!([{"name": "calm", "kind": "genre"}]),
+    ];
+    let edited = put(&server, &ben, &path, form(&album, &tags)).await;
+    let electronica = id(&server, &ben, "electronica").await;
+    let electronic = id(&server, &ben, "electronic").await;
+    let calm = format!("/tags/{}", id(&server, &ben, "calm").await);
+    let access = &root.access;
+
+    let mood = json!({"name": "Calm", "kind": "mood"});
+    let merge = json!({"from": [electronica]});
+    let into = format!("/tags/{electronic}/merge");
+    for (method, path, body) in [
+        ("PATCH", &calm, &mood),
+        ("DELETE", &calm, &Value::Null),
+        ("POST", &into, &merge),
+    ] {
+        server
+            .fails(method, path, &ben.access, body.clone(), "forbidden")
+            .await;
+    }
+
+    // Name and kind
+    let (status, tag) = server.call("PATCH", &calm, access, mood).await;
+    assert_eq!(status, 200, "{tag}");
+    assert_eq!(
+        (&tag["name"], &tag["kind"]),
+        (&json!("Calm"), &json!("mood"))
+    );
+    let quiet = json!({"name": "quiet", "kind": "mood"});
+    assert_eq!(server.call("PATCH", &calm, access, quiet).await.0, 200);
+    let found = server.get(&ben, "/search?q=quiet").await;
+    assert_eq!(found["songs"].as_array().unwrap().len(), 1);
+    assert_eq!(server.get(&ben, "/search?q=calm").await["songs"], json!([]));
+    undo(&server, &root).await;
+    undo(&server, &root).await;
+    assert_eq!(server.get(&ben, &path).await["tracks"], edited["tracks"]);
+    let taken = json!({"name": "Electronic", "kind": "genre"});
+    server
+        .fails("PATCH", &calm, access, taken, "invalid_request")
+        .await;
+
+    // A song with both keeps one.
+    post(&server, &root, &into, merge).await;
+    let tracks = server.get(&ben, &path).await["tracks"].clone();
+    assert_eq!(names(&tracks[0]["tags"]), ["electronic"]);
+    assert_eq!(names(&tracks[1]["tags"]), ["electronic"]);
+    let gone = format!("/tags/{electronica}");
+    server
+        .fails("GET", &gone, access, Value::Null, "not_found")
+        .await;
+
+    // The name of a tag that no song has any more is free.
+    let old = format!("/tags/{electronic}");
+    let name = json!({"name": "Electronica", "kind": "other"});
+    let (status, tag) = server.call("PATCH", &old, access, name).await;
+    assert_eq!(status, 200, "{tag}");
+    assert_eq!(
+        (&tag["name"], &tag["song_count"]),
+        (&json!("Electronica"), &json!(2))
+    );
+    undo(&server, &root).await;
+    undo(&server, &root).await;
+    assert_eq!(server.get(&ben, &path).await["tracks"], edited["tracks"]);
+
+    assert_eq!(
+        server.call("DELETE", &gone, access, Value::Null).await.0,
+        204
+    );
+    assert_eq!(
+        names(&server.get(&ben, "/tags").await),
+        ["calm", "electronic"]
+    );
+    assert_eq!(server.get(&root, "/changes").await[0]["kind"], "delete_tag");
+    undo(&server, &root).await;
+    assert_eq!(server.get(&ben, &path).await["tracks"], edited["tracks"]);
+}

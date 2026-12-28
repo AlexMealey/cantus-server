@@ -198,7 +198,10 @@ pub fn router() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(lookup::find_tags))
         .routes(routes!(tags::list_tags))
-        .routes(routes!(tags::get_tag))
+        .routes(routes!(tags::get_tag, tags::edit_tag, tags::delete_tag))
+        .routes(routes!(tags::merge_tags))
+        .routes(routes!(tags::match_tags))
+        .routes(routes!(tags::replace_tags))
         .routes(routes!(
             tagging::get_search,
             tagging::start_search,
