@@ -145,6 +145,7 @@ docker tag cantus-server cantus-server:previous
 ```
 
 Then repeat step 3 and run `docker compose up -d --no-build` in `/opt/cantus`.
+
 ### Going back to the old version
 
 If an update changes the database, the server first saves it as
@@ -197,6 +198,26 @@ keep their originals. iPhones and Macs need iOS 18.4 or Safari 18.4 to play Opus
    and region; for R2, the region is `auto`. Then run
    `docker compose up -d --no-build`.
 
+### Backblaze B2
+
+`setup.sh` does step 5 for you. In Backblaze's web console, the other steps are:
+
+1. Create a **private** bucket that only Cantus uses.
+2. In its lifecycle settings, choose **Keep only the last version**.
+3. In its CORS rules, share files with one origin, `https://YOUR.DOMAIN`, and apply this to the **S3-compatible API**.
+4. Create an application key that may **read and write** this bucket only. The master key does not work.
+
+The script then asks for the two parts of the key, and finds the bucket and endpoint by itself:
+
+| Question | What to enter |
+|---|---|
+| keyID | The long number, not the name of the key |
+| applicationKey | Only shown once, right after creating the key. It stays hidden while you paste it |
+
+Run `setup.sh` again to change the storage. It keeps everything else.
+
+### How music moves there
+
 New songs still go to the VPS first, which checks and converts them. Then they
 move to the bucket in the background, as do all songs that are already there. A file is only deleted from the VPS when the
 bucket has it. While the bucket cannot be reached, songs stay on the VPS and
@@ -237,7 +258,7 @@ and start again. Without the files, the server refuses to start.
 
 If nginx already runs on the VPS for other sites, it can take Caddy's place. The
 server and the web app are then in one container, which only nginx can reach.
-The [short version](../README.md#deployment) does this with a script, `setup.sh`,
+The [short version](../README.md#install) does this with a script, `setup.sh`,
 from a clone in any folder. Commands in this guide for `/opt/cantus` then belong in
 its `cantus-server/deploy`. To do it by hand, follow the steps
 above with these differences:
@@ -277,6 +298,39 @@ changing `.env`, because both need ports 80 and 443. The data stays.
 
 If nginx runs in a container too, it cannot use `127.0.0.1`. Put both containers
 in one Docker network and use `http://server:9097` in the nginx file.
+
+### Rocky Linux
+
+On Rocky Linux and its relatives, do this before setting up nginx. SELinux keeps nginx
+from reaching Cantus otherwise, and Certbot comes from EPEL:
+
+```sh
+dnf install -y nginx epel-release && dnf install -y certbot python3-certbot-nginx
+systemctl enable --now nginx
+setsebool -P httpd_can_network_connect 1
+firewall-cmd --permanent --add-service=http --add-service=https && firewall-cmd --reload
+systemctl enable --now certbot-renew.timer
+```
+
+### Another port
+
+If something else uses port 9097, `setup.sh` asks for another one. To change it later:
+
+| Where | Default | Example for port 9000 |
+|---|---|---|
+| `cantus-server/deploy/.env` | `#CANTUS_PORT=9097` | `CANTUS_PORT=9000` |
+| `/etc/nginx/conf.d/cantus.conf` | `proxy_pass http://127.0.0.1:9097;` | `proxy_pass http://127.0.0.1:9000;` |
+
+Then run `docker compose up -d --no-build` in `cantus-server/deploy` and
+`systemctl reload nginx`. Leave `CANTUS_LISTEN` alone: that is the port inside the
+container. Do not open this port in the firewall: only 80 and 443 have to be reachable.
+
+### If the image cannot be downloaded
+
+`setup.sh` then builds it, which needs a few GB of memory, for example on an ARM VPS. For a
+smaller one, build and copy the image on your **PC** as in step 3 above. For ARM, add
+`--platform linux/arm64` to the first command. Then run
+`cantus-server/deploy/setup.sh --no-build` on the VPS.
 
 ## Web app on another host
 
